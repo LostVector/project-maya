@@ -83,7 +83,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
   set(_maya_tests_default ON)
 endif()
 option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
-option(MAYA_BUILD_DS4_TCP_WORKER "Build the Linux HIP DeepSeek decode expert worker" OFF)
+option(MAYA_BUILD_DS4_TCP_WORKER "Build the Linux HIP DeepSeek TCP expert worker" OFF)
 option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
 
 # Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else

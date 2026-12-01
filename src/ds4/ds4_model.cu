@@ -48,6 +48,10 @@
 #include "ds4_ram_slice.hpp"
 #include "ds4_store.hpp"
 #include "ds4_usb4_worker.hpp"
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+#include "ds4_usb4_prefill_pack.hpp"
+#endif
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -714,6 +718,11 @@ struct Dev {
 // A queries, the indexer in slabs of AI), its GEMMs through FP16 reconstructions of the weights and cuBLAS
 
 struct Chunk {
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+    std::shared_ptr<float> evo_activation_stage;
+    bool evo_activation_stage_attempted = false;
+#endif
     int C = 0, A = 0, AI = 0;
     int AIM = 0;   // the indexer's slab rows at most (its q and block maps): AI rows of the context's width fit its scores
     int HQ = 0, OG = 0, FF = 0;              // (lay_chunk: this device's heads' width, wo_a groups, FFN share)
@@ -1115,6 +1124,10 @@ struct WinPlan {
 
 // ------------------------------------------------------------------ the model
 struct Model::Impl {
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+    evo_prefill::Accelerator evo_prefill_accelerator;
+#endif
     Options o;
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
     std::atomic<bool> peer_ar_failed{false}; // sticky across reset: reload after a transport failure
@@ -6181,6 +6194,10 @@ struct Model::Impl {
         std::vector<char> spec_k;
         bool spec(int k) const { return k >= 0 && (size_t) k < spec_k.size() && spec_k[(size_t) k]; }
         std::vector<int> routed_bounds;
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        const std::vector<uint8_t>* evo_skip = nullptr;
+#endif
         size_t skipped = 0, copied = 0;
         size_t pooled = 0;   // (DS4_FLOW_HELPER: EXL3 experts staged out of the helper's pool)
     };
@@ -6372,6 +6389,10 @@ struct Model::Impl {
             //  routing is known the rest skip their unpicked experts. The same slots, batches and sums: an expert no
             //  row picked adds nothing, copied or not)
             const bool skip_unpicked = S.skips(bt.k);
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+            if (S.evo_skip && (bt.il != S.routed_layer || bt.k != S.routed_chunk)) break;
+#endif
             if (skip_unpicked && (bt.il != S.routed_layer || bt.k != S.routed_chunk) && !S.spec(bt.k)) break;
             const int half = (int) (S.cp % P);
             const Layer& l0 = L[(size_t) bt.il];
@@ -6380,6 +6401,10 @@ struct Model::Impl {
                 if (!skip_unpicked || bt.il != S.routed_layer || bt.k != S.routed_chunk) return true;
                 const size_t v = (size_t) l0.pv_n + bt.j0 + i;   // (the streamed ones' virtual slots: from pv_n - slots lent
                                                                   //  to a prompt's buffers stream too, plan_streams)
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+                if (S.evo_skip && (*S.evo_skip)[v]) return false;
+#endif
                 return S.routed_bounds[v + 1] > S.routed_bounds[v];
             };
             int mi = 0;
@@ -19393,6 +19418,114 @@ struct Model::Impl {
         // the streamed experts as their batches arrive (each batch's slots freed for the copies at once), the VRAM ones
         // in shares between them (the device works while the copies run)
         const int di = l.dev, P = Chunk::kParts;
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        std::shared_ptr<evo_prefill::Job> evo;
+        static const bool evo_cost_log = std::getenv("MAYA_DS4_EVO_PP_TRACE") != nullptr;
+        const auto trace_us = [] {
+            return std::chrono::duration_cast<std::chrono::microseconds>(
+                evo_prefill::usb_clock::now().time_since_epoch()).count();
+        };
+        int64_t arrival_us=0, both_ready_us=0, admission_us=0, metadata_us=0, publish_us=0;
+        int64_t resized_us=0, gathered_us=0, submitted_us=0, joined_us=0;
+        const uint64_t evo_key = (uint64_t(wp.win) << 8) | unsigned(L0.il);
+        if (evo_prefill::Accelerator::enabled() && L0.nm == 2 && !rhp && !xsum &&
+            L0.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(L0.lay, 0) == gg::kTypeMXFP4 &&
+            gg::expert_type(L0.lay, 1) == gg::kTypeMXFP4 && gg::expert_type(L0.lay, 2) == gg::kTypeMXFP4 &&
+            g.dim == evo_prefill::dimension &&
+            g.ff == usb4::Worker::feed_forward && g.lim == usb4::Worker::swiglu_limit &&
+            l.k_exp == usb4::Worker::picks_per_row && T >= 2048 && S.skips(wp.k)) {
+            int first = L0.pv_n;
+            int batches = 0;
+            for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) {
+                ++batches;
+                if (q < S.cp) first = L0.pv_n + S.b[q].j0 + S.b[q].n;
+            }
+            const bool safe = batches > P && c.C >= evo_prefill::layer_row_limit && cp_dma && gg::usb4_prefill_compatible();
+            if (evo_cost_log && mi == 0) arrival_us=trace_us();
+            evo = evo_prefill_accelerator.arrive(evo_key, mi, safe ? first : -1);
+            if (evo_cost_log && mi == 0) both_ready_us=trace_us();
+            if (!evo) {
+                err = "Evo prefill ranks did not reach routing rendezvous";
+                return false;
+            }
+            if (mi == 0) {
+                const auto& frontier = evo->first_cancellable;
+                if (frontier[0] >= 0 && frontier[1] >= 0 && evo_prefill_accelerator.available()) {
+                    std::vector<evo_prefill::EligibleExpert> eligible;
+                    int local_uploads = 0;
+                    const int first_cancellable = std::max(frontier[0], frontier[1]);
+                    for (int v = first_cancellable; v < primary_vs; ++v) {
+                        const int count = b[v+1] - b[v];
+                        if (!count) continue;
+                        ++local_uploads;
+                        const int expert = L0.host_list[v - L0.pv_n];
+                        const int slot = evo_prefill_accelerator.slot(L0.il, expert);
+                        if (slot >= 0 && mx_packed_expert(L0, expert, 0) && mx_packed_expert(L0, expert, 1))
+                            eligible.push_back({v, slot, count});
+                    }
+                    evo->work.admission = evo_prefill::admit(
+                        eligible, first_cancellable, local_uploads, unit(l), {});
+                    if (!evo->work.admission.accepted.empty()) {
+                        if (evo_cost_log) admission_us=trace_us();
+                        std::vector<int> routes(size_t(T) * kPicks);
+                        std::vector<float> coeffs(routes.size());
+                        CK(cudaMemcpy(routes.data(), c.ridx, routes.size()*sizeof(int), cudaMemcpyDeviceToHost));
+                        CK(cudaMemcpy(coeffs.data(), c.rw, coeffs.size()*sizeof(float), cudaMemcpyDeviceToHost));
+                        if (!evo_prefill::pack(evo->work, b, l.vs_pin, L0.n_exp, routes, coeffs, T, kPicks, l.k_exp)) {
+                            std::fprintf(stderr, "ds4: USB4 prefill route bounds disagreed, keeping experts local\n");
+                            evo->work = {};
+                        }
+                    }
+                    if (!evo->work.frames.empty()) {
+                        if (evo_cost_log) metadata_us=trace_us();
+                        auto& a = evo->work;
+
+                        const size_t activation_elements = size_t(a.rows.count) * D;
+                        static const bool pin = [] {
+                            const char* option = std::getenv("MAYA_DS4_EVO_PP_PINNED");
+                            return !option || std::strcmp(option, "0") != 0;
+                        }();
+                        if (pin && !c.evo_activation_stage_attempted) {
+                            c.evo_activation_stage_attempted = true;
+                            float* storage = nullptr;
+                            if (cudaMallocHost(&storage, size_t(evo_prefill::layer_row_limit) * D * sizeof(float)) ==
+                                cudaSuccess)
+                                c.evo_activation_stage.reset(storage, [](float* ptr) { (void) cudaFreeHost(ptr); });
+                            else {
+                                (void) cudaGetLastError();
+                                std::fprintf(stderr, "ds4: USB4 prefill using pageable activation staging\n");
+                            }
+                        }
+                        // A pending network read keeps its buffer until it finishes.
+                        if (c.evo_activation_stage.use_count() == 1) a.pinned_activation = c.evo_activation_stage;
+                        if (!a.pinned_activation) a.activation.resize(activation_elements);
+                        float* activation_dst = a.pinned_activation ? a.pinned_activation.get() : a.activation.data();
+                        if (evo_cost_log) resized_us=trace_us();
+                        evo_prefill::gather_rows<<<dim3((D+255)/256,a.rows.count),256,0,s>>>(c.x,c.y,a.rows);
+                        CK(cudaGetLastError());
+                        if (evo_cost_log) gathered_us=trace_us();
+                        CK(cudaMemcpyAsync(activation_dst, c.y, activation_elements*sizeof(float), cudaMemcpyDeviceToHost, s));
+                        if (evo_cost_log) submitted_us=trace_us();
+                        CK(cudaStreamSynchronize(s));
+                        if (evo_cost_log) joined_us=trace_us();
+                    }
+                }
+                evo_prefill_accelerator.publish(evo);
+                if (evo_cost_log) {
+                    publish_us=trace_us();
+                    if (joined_us) std::fprintf(stderr,
+                        "EVO_PP_STAGE layer=%d pos=%lld rows=%d pinned=%d resize_us=%lld enqueue_gather_us=%lld "
+                        "submit_copy_us=%lld wait_stream_us=%lld publish_us=%lld\n",
+                        L0.il, (long long)p0, evo->work.rows.count, int(bool(evo->work.pinned_activation)),
+                        (long long)(resized_us-metadata_us), (long long)(gathered_us-resized_us),
+                        (long long)(submitted_us-gathered_us), (long long)(joined_us-submitted_us),
+                        (long long)(publish_us-joined_us));
+                }
+            }
+            if (!evo->work.skip.empty()) S.evo_skip = &evo->work.skip;
+        }
+#endif
         if (S.skips(wp.k)) {
             S.routed_layer = L0.il;
             S.routed_chunk = wp.k;
@@ -19413,6 +19546,20 @@ struct Model::Impl {
             const int half = (int) (S.kp % P);
             CK(cudaStreamWaitEvent(s, c.filled[half], 0));
             const int v0 = L0.pv_n + bt.j0;
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+            if (S.evo_skip) {
+                auto* ring = c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride;
+                auto remote = [&](int v) { return S.evo_skip && (*S.evo_skip)[v]; };
+                for (int first = v0, last = v0 + bt.n; first < last;) {
+                    if (remote(first)) { ++first; continue; }
+                    int end = first + 1;
+                    while (end < last && !remote(end)) ++end;
+                    if (!run_set(d,c,l,ring,v0,c.ring_stride,c.bounds,b.data(),first,end,T,err)) return false;
+                    first = end;
+                }
+            } else
+#endif
             if (!run_set(d, c, l, c.ring + (size_t) half * (c.ring_n / P) * c.ring_stride, v0, c.ring_stride, c.bounds,
                          b.data(), v0, v0 + bt.n, T, err))
                 return false;
@@ -19424,6 +19571,60 @@ struct Model::Impl {
             v_done = v_to;
         }
         if (!run_vram(d, c, L0, l, l, b.data(), v_done, L0.pv_n, T, err)) return false;
+
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (evo) {
+            if (S.evo_skip) {
+                const auto join_start = evo_prefill::usb_clock::now();
+                const auto& reply = evo->remote.get();
+                const auto join_us = std::chrono::duration_cast<std::chrono::microseconds>(
+                    evo_prefill::usb_clock::now()-join_start).count();
+                const int64_t merge_start_us = evo_cost_log && mi == 0 ? trace_us() : 0;
+                if (reply.ok && mi == 0) {
+                    const auto& rows = evo->work.rows;
+                    CK(cudaMemcpyAsync(c.y, reply.values.data(), reply.values.size()*sizeof(float),
+                                       cudaMemcpyHostToDevice, s));
+                    evo_prefill::add_rows<<<dim3((D+255)/256,rows.count),256,0,s>>>(c.acc,c.y,rows);
+                    CK(cudaGetLastError());
+                    CK(cudaStreamSynchronize(s));
+                }
+                if (!reply.ok) {
+                    // Future copies are held while this layer owns the ring. Retry
+                    // each skipped shard in the first slot, on the compute stream.
+                    for (const auto& accepted : evo->work.admission.accepted) {
+                        const int v = accepted.virtual_slot;
+                        const int expert = L0.host_list[v-L0.pv_n];
+                        if (!copy_streamed(L0,mi,expert,nullptr,c.ring,s,err) ||
+                            !run_set(d,c,l,c.ring,v,c.ring_stride,c.bounds,b.data(),v,v+1,T,err))
+                            return false;
+                        c.stream_bytes += double(unit(l));
+                    }
+                    CK(cudaStreamSynchronize(s));
+                }
+                if (evo_cost_log && mi == 0) {
+                    const int64_t local_us=std::chrono::duration_cast<std::chrono::microseconds>(
+                        join_start.time_since_epoch()).count()-publish_us;
+                    std::fprintf(stderr,
+                        "EVO_PP_COST layer=%d pos=%lld rendezvous_us=%lld admission_us=%lld metadata_us=%lld "
+                        "gather_publish_us=%lld local_host_us=%lld join_us=%lld merge_or_retry_sync_us=%lld\n",
+                        L0.il,(long long)p0,(long long)(both_ready_us-arrival_us),
+                        (long long)(admission_us-both_ready_us),(long long)(metadata_us-admission_us),
+                        (long long)(publish_us-metadata_us),(long long)local_us,(long long)join_us,
+                        (long long)(trace_us()-merge_start_us));
+                }
+                const auto& admission=evo->work.admission;
+                if (mi == 0 || !reply.ok)
+                    std::fprintf(stderr,
+                        "EVO_PP rank=%d layer=%d pos=%lld rows=%d experts=%zu frames=%d success=%d saved_bytes=%llu service_us=%lld join_us=%lld\n",
+                        d.id,L0.il,static_cast<long long>(p0),evo->work.rows.count,admission.accepted.size(),
+                        reply.frames,int(reply.ok),static_cast<unsigned long long>(reply.ok ? admission.avoided_bytes_per_rank : 0),
+                        static_cast<long long>(reply.service_us),static_cast<long long>(join_us));
+                S.evo_skip = nullptr;
+                if (!copy_ahead(d,c,S,di,err)) return false;
+            }
+            evo_prefill_accelerator.depart(evo_key,evo);
+        }
+#endif
         // The helper computed full experts. Add their share on the lead only, before the TP reduction.
         if (helper_pending) helper_drain.p->finish(c.acc, T);
         if (xsum) moe_x_finish(c.acc, c.acc64, (size_t) T * D, s);

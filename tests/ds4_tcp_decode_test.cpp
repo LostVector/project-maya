@@ -1,4 +1,4 @@
-#include "../src/ds4/ds4_usb4_worker.hpp"
+#include "../src/ds4/ds4_usb4_prefill_pack.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -9,6 +9,37 @@ using namespace std::chrono_literals;
 namespace {
 void expect(bool condition, const char* detail) {
     if (!condition) throw std::runtime_error(detail);
+}
+
+void exercise_prefill_pack() {
+    using namespace maya::ds4::evo_prefill;
+    constexpr std::uint64_t shard_bytes = 9'400'320;
+    const std::array candidates{
+        EligibleExpert{0, 12, 1}, EligibleExpert{1, 99, 3}, EligibleExpert{2, 8, 3},
+        EligibleExpert{3, 42, 17},
+    };
+    const auto choice = admit(candidates, 1, 24, shard_bytes, {});
+    expect(choice.accepted.size() == 2 && choice.avoided_bytes_per_rank == 2 * shard_bytes,
+           "admission must retain submitted and heavily routed experts locally");
+    const std::vector<int> bounds{0, 1, 4, 7, 8};
+    const int slots[]{3, 1, 2, 0};
+    const std::vector<int> routes{0, 2, 1, 3, 2, 1, 2, 1};
+    const std::vector<float> weights{.1f, .2f, .3f, .4f, .5f, .6f, .7f, .8f};
+    Work work;
+    work.admission = choice;
+    expect(pack(work, bounds, slots, 4, routes, weights, 4, 2, 2), "pack routed activations");
+    expect(work.rows.count == 4 && work.frames.size() == 1 && work.frames.front().picks.size() == 6,
+           "send each activation once while preserving all admitted picks");
+    expect(work.skip == std::vector<uint8_t>{0, 1, 1, 0}, "skip only admitted expert slots");
+    expect(work.frames.front().picks.front().weight == weights[1] && work.rows.original[3] == 1,
+           "preserve pick weights and the inverse row mapping");
+
+    Work disagree;
+    disagree.admission = choice;
+    disagree.admission.accepted.front().rows = 1;
+    expect(!pack(disagree, bounds, slots, 4, routes, weights, 4, 2, 2) &&
+           disagree.skip.empty() && disagree.frames.empty(),
+           "inconsistent routing must leave all work local");
 }
 
 enum class Fault { none, disconnect, wrong_sequence, nonfinite, send_failure };
@@ -76,6 +107,7 @@ void exercise(Fault fault) {
 
 int main() {
     try {
+        exercise_prefill_pack();
         for (auto fault : {Fault::none, Fault::disconnect, Fault::wrong_sequence, Fault::nonfinite, Fault::send_failure})
             exercise(fault);
         return 0;
