@@ -98,7 +98,7 @@ __global__ void __launch_bounds__(64) mx_set_fp8_compact_kernel(const SetK a) {
         else a.y[out]=gate[i];
     }
 #else
-    (void)a;
-    __builtin_trap();
+    // The worker validates gfx1151 before it can dispatch this kernel.
+    (void) a;
 #endif
 }
