@@ -1,0 +1,227 @@
+#include "ds4_usb4_worker.hpp"
+
+#include "ds4_gguf.cuh"
+
+#include <openssl/evp.h>
+
+#include <memory>
+#include <stdexcept>
+
+namespace {
+namespace gg = maya::ds4::gguf;
+namespace wire = maya::ds4::usb4;
+using namespace std::chrono_literals;
+
+void check(cudaError_t result) {
+    if (result != cudaSuccess) throw std::runtime_error(cudaGetErrorString(result));
+}
+
+struct Stream {
+    cudaStream_t handle{};
+    Stream() { check(cudaStreamCreate(&handle)); }
+    ~Stream() { cudaStreamDestroy(handle); }
+};
+
+template <typename T>
+struct Device {
+    T* data{};
+    explicit Device(size_t count) {
+        check(cudaMalloc(reinterpret_cast<void**>(&data), count * sizeof(T)));
+    }
+    ~Device() { cudaFree(data); }
+    Device(const Device&) = delete;
+
+    void upload(const T* source, size_t count, cudaStream_t stream) const {
+        check(cudaMemcpyAsync(data, source, count * sizeof(T), cudaMemcpyHostToDevice, stream));
+    }
+};
+
+class Experts {
+    static constexpr int stride = 8;
+    static constexpr int entries = wire::max_rows * stride;
+    static constexpr int activations = wire::max_rows * wire::dimension;
+    static constexpr size_t experts_per_slab = 32;
+
+    Stream stream_;
+    std::vector<std::unique_ptr<Device<uint8_t>>> slabs_;
+    std::vector<uint8_t*> resident_;
+    Device<unsigned long long> plan_{entries}, groups_{entries};
+    Device<int> starts_{entries + 1}, indices_{entries}, count_{1};
+    Device<float> scales_{entries}, input_{activations}, hidden_{entries * wire::feed_forward},
+        partial_{entries * wire::dimension}, output_{activations};
+
+public:
+    void load(const char* path, const wire::Manifest& map) {
+        std::ifstream weights(path, std::ios::binary | std::ios::ate);
+        const auto length = weights.tellg();
+        if (length <= 0 || size_t(length) != map.count * wire::expert_bytes)
+            throw std::runtime_error("resident weights have the wrong length for the manifest");
+        weights.seekg(0);
+        auto digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+        if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+            throw std::runtime_error("could not initialize the weight digest");
+        std::vector<uint8_t> expert(wire::expert_bytes);
+        for (size_t slot = 0; slot < map.count; ++slot) {
+            if (slot % experts_per_slab == 0) {
+                const size_t count = std::min(experts_per_slab, map.count - slot);
+                slabs_.push_back(std::make_unique<Device<uint8_t>>(count * wire::expert_bytes));
+            }
+            if (!weights.read(reinterpret_cast<char*>(expert.data()), expert.size()))
+                throw std::runtime_error("truncated resident weights");
+            if (EVP_DigestUpdate(digest.get(), expert.data(), expert.size()) != 1)
+                throw std::runtime_error("could not update the weight digest");
+            auto* destination = slabs_.back()->data + slot % experts_per_slab * wire::expert_bytes;
+            resident_.push_back(destination);
+            check(cudaMemcpyAsync(destination, expert.data(), expert.size(), cudaMemcpyHostToDevice, stream_.handle));
+            check(cudaStreamSynchronize(stream_.handle));
+        }
+        std::array<unsigned char, 32> hash{};
+        unsigned int size = 0;
+        if (EVP_DigestFinal_ex(digest.get(), hash.data(), &size) != 1 || size != hash.size())
+            throw std::runtime_error("could not finish the weight digest");
+        std::string actual;
+        constexpr char hex[] = "0123456789abcdef";
+        for (auto byte : hash) {
+            actual += hex[byte >> 4];
+            actual += hex[byte & 15];
+        }
+        if (actual != map.digest) throw std::runtime_error("weights do not match the manifest digest");
+        std::fprintf(stderr, "Loaded %zu experts (%zu bytes)\n", resident_.size(), size_t(length));
+    }
+
+    bool compute(uint32_t rows, std::vector<wire::Pick>& picks,
+                 const std::vector<float>& input, std::vector<float>& output) {
+        std::array<unsigned long long, entries> plan{}, groups{};
+        std::array<float, entries> scales{};
+        std::array<int, entries + 1> starts{};
+        std::array<int, entries> indices{};
+        std::sort(picks.begin(), picks.end(), [](const auto& a, const auto& b) { return a.slot < b.slot; });
+        uint32_t previous = UINT32_MAX;
+        int group_count = 0, index_count = 0;
+        for (const auto& pick : picks) {
+            if (pick.slot >= resident_.size() || pick.row >= rows || pick.original_pick >= wire::picks_per_row ||
+                !std::isfinite(pick.weight)) return false;
+            const auto address = reinterpret_cast<unsigned long long>(resident_[pick.slot]);
+            const auto position = pick.row * stride + pick.original_pick;
+            if (plan[position]) return false;
+            plan[position] = address;
+            scales[position] = pick.weight;
+            if (pick.slot != previous) {
+                starts[group_count] = index_count;
+                groups[group_count++] = address;
+                previous = pick.slot;
+            }
+            indices[index_count++] = int(position);
+        }
+        starts[group_count] = index_count;
+        const auto stream = stream_.handle;
+        plan_.upload(plan.data(), rows * stride, stream);
+        scales_.upload(scales.data(), rows * stride, stream);
+        groups_.upload(groups.data(), group_count, stream);
+        starts_.upload(starts.data(), group_count + 1, stream);
+        indices_.upload(indices.data(), index_count, stream);
+        count_.upload(&group_count, 1, stream);
+        input_.upload(input.data(), input.size(), stream);
+
+        maya::kernels::exl3::WinArgs args{};
+        args.grp_ptr = groups_.data;
+        args.grp_start = starts_.data;
+        args.grp_ent = indices_.data;
+        args.n_groups = count_.data;
+        args.plan_ptr = plan_.data;
+        args.plan_w = scales_.data;
+        args.x = input_.data;
+        args.x_stride = wire::dimension;
+        args.h = hidden_.data;
+        args.part = partial_.data;
+        args.out = output_.data;
+        args.out_stride = wire::dimension;
+        args.lay.fmt = gg::kFmtMXFP4;
+        for (int role = 0; role < 3; ++role) args.lay.trellis[role] = role * wire::matrix_bytes;
+        args.k = wire::picks_per_row;
+        args.n_embd = wire::dimension;
+        args.n_ff = wire::feed_forward;
+        args.limit = wire::swiglu_limit;
+        args.T = int(rows);
+        if (!gg::win_experts(args, stream, /*cpu_order=*/true))
+            throw std::runtime_error("remote decode kernel rejected the expert job");
+        check(cudaMemcpyAsync(output.data(), output_.data, output.size() * sizeof(float),
+                              cudaMemcpyDeviceToHost, stream));
+        check(cudaStreamSynchronize(stream));
+        return gg::launch_errors() == 0;
+    }
+};
+
+void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map) {
+    std::array<char, 64> digest{};
+    const auto handshake_deadline = wire::Clock::now() + 2s;
+    if (!socket.read(digest.data(), digest.size(), handshake_deadline) ||
+        std::string_view(digest.data(), digest.size()) != map.digest ||
+        !socket.write("K", 1, handshake_deadline)) return;
+
+    std::vector<wire::Pick> picks;
+    std::vector<float> input, output;
+    while (socket.ready(POLLIN, wire::Clock::time_point::max())) {
+        wire::Request request{};
+        const auto deadline = wire::Clock::now() + 2s;
+        if (!socket.read(&request, sizeof(request), deadline) || request.tag != wire::magic ||
+            request.rows == 0 || request.rows > wire::max_rows || request.picks == 0 ||
+            request.picks > request.rows * wire::picks_per_row) return;
+        picks.resize(request.picks);
+        input.resize(size_t(request.rows) * wire::dimension);
+        output.resize(input.size());
+        if (!socket.read(picks.data(), picks.size() * sizeof(wire::Pick), deadline) ||
+            !socket.read(input.data(), input.size() * sizeof(float), deadline)) return;
+        const auto start = wire::Clock::now();
+        if (!experts.compute(request.rows, picks, input, output)) return;
+        const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(wire::Clock::now() - start).count();
+        const wire::Reply reply{request.sequence, request.rows, uint64_t(elapsed)};
+        if (!socket.write(&reply, sizeof(reply), deadline) ||
+            !socket.write(output.data(), output.size() * sizeof(float), deadline)) return;
+    }
+}
+
+void serve(const char* bind, const char* port, const char* weights, const char* manifest) {
+    sockaddr_in6 target{};
+    if (!wire::address(target, bind, port))
+        throw std::runtime_error("expected a link-local IPv6 address on thunderbolt0 and a valid port");
+    wire::Manifest map;
+    if (!map.read(manifest)) throw std::runtime_error("invalid expert manifest");
+
+    Experts experts;
+    experts.load(weights, map);
+    std::vector<wire::Pick> warm{{0, 0, 0, 1.0f}};
+    std::vector<float> zero(wire::dimension), output(zero.size());
+    if (!experts.compute(1, warm, zero, output)) throw std::runtime_error("decode kernel warmup failed");
+
+    wire::Socket listener(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
+    const int enabled = 1;
+    if (listener.get() < 0 ||
+        setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) != 0 ||
+        ::bind(listener.get(), reinterpret_cast<const sockaddr*>(&target), sizeof(target)) != 0 ||
+        listen(listener.get(), 1) != 0) throw std::runtime_error(std::strerror(errno));
+    std::fprintf(stderr, "Ready on [%s%%thunderbolt0]:%s\n", bind, port);
+    for (;;) {
+        const int fd = accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        if (fd < 0 && errno == EINTR) continue;
+        if (fd < 0) throw std::runtime_error(std::strerror(errno));
+        wire::Socket peer(fd);
+        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) == 0)
+            serve_peer(peer, experts, map);
+    }
+}
+}  // namespace
+
+int main(int argc, char** argv) {
+    if (argc != 5) {
+        std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights> <expert-map>\n", argv[0]);
+        return 2;
+    }
+    try {
+        serve(argv[1], argv[2], argv[3], argv[4]);
+        return 0;
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "maya-ds4-tcp-worker: %s\n", error.what());
+        return 1;
+    }
+}
