@@ -47,6 +47,7 @@
 #include "ds4_prompt_mem.hpp"
 #include "ds4_ram_slice.hpp"
 #include "ds4_store.hpp"
+#include "ds4_usb4_worker.hpp"
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
 #include "maya/kernels/exl3.hpp"
@@ -1085,6 +1086,7 @@ struct Group {
     std::shared_ptr<HostReducer> hred;   // a chunk's all-reduces summed on the host (5 members or more)
 };
 
+constexpr int kDecodeLaneRequest = 1 << 8;
 constexpr int kMaxL = 64;   // layers (the trunk's and the drafter's) a window plan covers
 
 // what a window's layers need from the host, decided before they run (threads enqueue the layers concurrently): the
@@ -16214,6 +16216,15 @@ struct Model::Impl {
     void serve_lane() {
         unsigned next = 1;
         rtrace_open();
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        usb4::Worker usb4_worker;
+        const char* usb4_map = std::getenv("MAYA_DS4_USB4_MAP");
+        const bool usb4_ready = usb4_worker.open(std::getenv("MAYA_DS4_USB4_PEER"),
+            std::getenv("MAYA_DS4_USB4_PORT"), usb4_map);
+        if (usb4_map)
+            std::fprintf(stderr, "ds4: USB4 experts %s\n", usb4_ready ? "connected" : "using the local CPU lane");
+        uint64_t usb4_sent = 0, usb4_answered = 0, usb4_failed = 0, usb4_picks = 0;
+#endif
         auto last = std::chrono::steady_clock::now();
         // Idle (through a prompt, between requests) the thread backs off in stages instead of waking every 20 us for
         // good - a core of a server busy enough to show in `top` while nothing ran (issue #685).  A decode's routes
@@ -16270,7 +16281,8 @@ struct Model::Impl {
             }
             deep = false;
             std::atomic_thread_fence(std::memory_order_acquire);
-            const int li = layer_of[next % kRing].load(std::memory_order_acquire);
+            const int lane_route = layer_of[next % kRing].load(std::memory_order_acquire);
+            const int li = lane_route & ~kDecodeLaneRequest;
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
@@ -16388,79 +16400,146 @@ struct Model::Impl {
                     else lane_take_win(l, ln_cls[(size_t) lc], picks, lt, next, r.ids, T);
                 }
                 std::sort(picks.begin(), picks.end());
-                for (size_t a = 0; a < picks.size();) {
-                    Ent en;
-                    en.e = picks[a].first;
-                    en.slot0 = nslots;
-                    en.n = 0;
-                    while (a < picks.size() && picks[a].first == en.e && en.n < kc::kExl3CpuMaxN) {
-                        const int t = picks[a].second / kPicks, i = picks[a].second % kPicks;
-                        en.tok[en.n++] = t;
-                        tok_of[nslots] = t;
-                        pick_of[nslots] = i;
-                        wv[nslots] = r.w[t][i];
-                        ++nslots;
-                        ++a;
-                    }
-                    ents.push_back(en);
-                }
-                // lookahead: the entries asked for early (or in the RAM tier) computed first, so the ones asked for
-                // only now get the others' time to come in from the SSD (their slots, so the sums, stay the same)
-                int ord[kWin * kPicks];
-                const int* po = nullptr;
-                if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
-                    ents.size() <= (size_t) (kWin * kPicks)) {
-                    const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
-                    int n = 0;
-                    for (int pass = 0; pass < 2; ++pass)
-                        for (size_t q = 0; q < ents.size(); ++q) {
-                            const int e = ents[q].e;
-                            const bool early = !file_read(l, e) || (fa[e] & 8) != 0;
-                            if (early == (pass == 0)) ord[n++] = (int) q;
+                auto compute_local = [&](const std::vector<std::pair<int, int>>& planned) {
+                    ents.clear();
+                    nslots = 0;
+                    for (size_t a = 0; a < planned.size();) {
+                        Ent en;
+                        en.e = planned[a].first;
+                        en.slot0 = nslots;
+                        en.n = 0;
+                        while (a < planned.size() && planned[a].first == en.e && en.n < kc::kExl3CpuMaxN) {
+                            const int t = planned[a].second / kPicks, i = planned[a].second % kPicks;
+                            en.tok[en.n++] = t;
+                            tok_of[nslots] = t;
+                            pick_of[nslots] = i;
+                            wv[nslots] = r.w[t][i];
+                            ++nslots;
+                            ++a;
                         }
-                    po = ord;
-                }
-                if (!ents.empty()) {
-                    const double tc = now_ms();
-                    if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
-                    else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
-                    lt.c_ms = now_ms() - tc;
-                    lt.n_cpu = (int) ents.size();
-                    const int D = g.dim;
-                    // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
-                    //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
-                    //  layer: a part a member, each member's own row of the picks)
-                    const bool own = lane_par && lane_par_layer(l);
-                    if (own) {
-                        const int nm = l.nm > 1 ? l.nm : 1;
-                        for (int m = 0; m < nm; ++m) {
-                            float* pk_rows = lane_pick_member(next, m);
-                            for (int sl = 0; sl < nslots; ++sl) {
-                                const int t = tok_of[sl], i = pick_of[sl];
-                                std::memcpy(pk_rows + ((size_t) t * kPicks + (size_t) i) * D,
-                                            c_yd.data() + (size_t) (nm > 1 ? m * kSlots + sl : sl) * D,
-                                            (size_t) D * sizeof(float));
-                                rp.pmask[t] |= 1 << i;   // (the picks the lane answered: the same for every member)
+                        ents.push_back(en);
+                    }
+                    // lookahead: the entries asked for early (or in the RAM tier) computed first, so the ones asked for
+                    // only now get the others' time to come in from the SSD (their slots, so the sums, stay the same)
+                    int ord[kWin * kPicks];
+                    const int* po = nullptr;
+                    if (ahead_order && !ahead_for.empty() && ahead_for[(size_t) li] == next && ents.size() > 1 &&
+                        ents.size() <= (size_t) (kWin * kPicks)) {
+                        const uint8_t* fa = ahead_fl.data() + (size_t) li * 1024;
+                        int n = 0;
+                        for (int pass = 0; pass < 2; ++pass)
+                            for (size_t q = 0; q < ents.size(); ++q) {
+                                const int e = ents[q].e;
+                                const bool early = !file_read(l, e) || (fa[e] & 8) != 0;
+                                if (early == (pass == 0)) ord[n++] = (int) q;
+                            }
+                        po = ord;
+                    }
+                    if (!ents.empty()) {
+                        const double tc = now_ms();
+                        if (store && store->covers(l.il)) cpu_experts_store(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
+                        else cpu_experts(l, &r.x[0][0], ents, (size_t) kMaxDim, po);
+                        lt.c_ms = now_ms() - tc;
+                        lt.n_cpu = (int) ents.size();
+                        const int D = g.dim;
+                        // (DS4_LANE_PARITY: each slot's output as its pick's own part - the device sums it in the pick's
+                        //  place, as it would have summed the expert from its VRAM; no weighted sum here.  A tensor-parallel
+                        //  layer: a part a member, each member's own row of the picks)
+                        const bool own = lane_par && lane_par_layer(l);
+                        if (own) {
+                            const int nm = l.nm > 1 ? l.nm : 1;
+                            for (int m = 0; m < nm; ++m) {
+                                float* pk_rows = lane_pick_member(next, m);
+                                for (int sl = 0; sl < nslots; ++sl) {
+                                    const int t = tok_of[sl], i = pick_of[sl];
+                                    std::memcpy(pk_rows + ((size_t) t * kPicks + (size_t) i) * D,
+                                                c_yd.data() + (size_t) (nm > 1 ? m * kSlots + sl : sl) * D,
+                                                (size_t) D * sizeof(float));
+                                    rp.pmask[t] |= 1 << i;   // (the picks the lane answered: the same for every member)
+                                }
                             }
                         }
-                    }
-                    for (int t = 0; !own && t < T; ++t) {
-                        bool any = false;
-                        for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
-                        if (!any) continue;
-                        float* o = rp.part[t];
-                        for (int e = 0; e < D; ++e) o[e] = 0.0f;
-                        for (int sl = 0; sl < nslots; ++sl) {
-                            if (tok_of[sl] != t) continue;
-                            const float* y = c_yd.data() + (size_t) sl * D;
-                            for (int e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
+                        for (int t = 0; !own && t < T; ++t) {
+                            bool any = false;
+                            for (int sl = 0; sl < nslots; ++sl) any = any || tok_of[sl] == t;
+                            if (!any) continue;
+                            float* o = rp.part[t];
+                            for (int e = 0; e < D; ++e) o[e] = 0.0f;
+                            for (int sl = 0; sl < nslots; ++sl) {
+                                if (tok_of[sl] != t) continue;
+                                const float* y = c_yd.data() + (size_t) sl * D;
+                                for (int e = 0; e < D; ++e) o[e] += wv[sl] * y[e];
+                            }
+                            rp.cpu[t] = 1;
                         }
-                        rp.cpu[t] = 1;
+                        const double cpu_end = now_ms();
+                        st.cpu_ms += cpu_end - tc;
+                        st.cpu_experts += nslots;
+                        if (l.mtp) st.draft_cpu += nslots;
                     }
-                    st.cpu_ms += now_ms() - tc;
-                    st.cpu_experts += nslots;
-                    if (l.mtp) st.draft_cpu += nslots;
-                }
+                };
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+                if (usb4_worker.available() && (lane_route & kDecodeLaneRequest) &&
+                    !l.mtp && l.nm > 1 && !lane_par && l.lay.fmt == gg::kFmtMXFP4 &&
+                    g.dim == usb4::Worker::dimension && g.ff == usb4::Worker::feed_forward &&
+                    g.lim == usb4::Worker::swiglu_limit && l.k_exp == usb4::Worker::picks_per_row &&
+                    T <= usb4::Worker::max_rows &&
+                    gg::expert_type(l.lay, 0) == gg::kTypeMXFP4 && gg::expert_type(l.lay, 1) == gg::kTypeMXFP4 &&
+                    gg::expert_type(l.lay, 2) == gg::kTypeMXFP4) {
+                    std::vector<usb4::Worker::Pick> remote;
+                    std::vector<std::pair<int, int>> local;
+                    std::vector<int> rows;
+                    int distinct = 0, previous = -1;
+                    std::array<int, usb4::Worker::max_rows> compact;
+                    compact.fill(-1);
+                    for (size_t i = 0; i < picks.size(); ++i) {
+                        const auto& pick = picks[i];
+                        const int slot = usb4_worker.slot(li, pick.first);
+                        if (slot < 0) {
+                            local.push_back(pick);
+                            continue;
+                        }
+                        if (slot != previous) {
+                            ++distinct;
+                            previous = slot;
+                        }
+                        const int row = pick.second / kPicks;
+                        const int original_pick = pick.second % kPicks;
+                        if (compact[row] < 0) {
+                            compact[row] = (int) rows.size();
+                            rows.push_back(row);
+                        }
+                        remote.push_back({(uint32_t) slot, (uint32_t) compact[row], (uint32_t) original_pick,
+                            r.w[row][original_pick]});
+                    }
+                    // A single remote expert is worthwhile only when CPU work remains to overlap.
+                    if (distinct >= 2 || (T == 1 && distinct == 1 && !local.empty())) {
+                        const auto status = usb4::complete_decode(usb4_worker, next, remote, rows,
+                            &r.x[0][0], kMaxDim, picks, local, compute_local,
+                            [&](const std::vector<float>& answer) {
+                                for (size_t i = 0; i < rows.size(); ++i) {
+                                    float* destination = rp.part[rows[i]];
+                                    const float* partial = answer.data() + i * g.dim;
+                                    if (rp.cpu[rows[i]]) {
+                                        for (int j = 0; j < g.dim; ++j) destination[j] += partial[j];
+                                    } else {
+                                        std::memcpy(destination, partial, (size_t) g.dim * sizeof(float));
+                                        rp.cpu[rows[i]] = 1;
+                                    }
+                                }
+                            });
+                        if (status != usb4::DecodeResult::local) ++usb4_sent;
+                        if (status == usb4::DecodeResult::remote) {
+                            ++usb4_answered;
+                            usb4_picks += remote.size();
+                        }
+                        if (status == usb4::DecodeResult::retry) ++usb4_failed;
+                    } else {
+                        compute_local(picks);
+                    }
+                } else
+#endif
+                    compute_local(picks);
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
                     std::sort(hpicks.begin(), hpicks.end());
@@ -16473,6 +16552,12 @@ struct Model::Impl {
             ++next;
             last = std::chrono::steady_clock::now();
         }
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (usb4_map)
+            std::fprintf(stderr, "ds4: USB4 experts sent=%llu answered=%llu fallback=%llu picks=%llu\n",
+                (unsigned long long) usb4_sent, (unsigned long long) usb4_answered,
+                (unsigned long long) usb4_failed, (unsigned long long) usb4_picks);
+#endif
     }
 
     // ---- the decode path's PCIe lane (ds4_pcie.hpp).  A decoded token's routed experts that VRAM does not hold were all
@@ -18495,7 +18580,7 @@ struct Model::Impl {
         for (int i = 0; i < n; ++i) tk[i + 1] = drafts[(size_t) i];
         spec_win = true;
         const double tv = now_ms();
-        const bool ok = forward(tk, T, T, err, 0);   // (a window streams nothing - the lane is a decoded token's)
+        const bool ok = forward(tk, T, T, err, 0, /*decode=*/true);   // (a window streams nothing - the lane is a decoded token's)
         st.verify_ms += now_ms() - tv;
         spec_win = false;
         if (!ok) return false;
@@ -18638,7 +18723,7 @@ struct Model::Impl {
     bool step(int token, bool want_logits, std::string& err) {
         main_at.store("a decode step", std::memory_order_relaxed);
         tok_ab_begin();
-        const bool ok = forward(&token, 1, want_logits ? 1 : 0, err);
+        const bool ok = forward(&token, 1, want_logits ? 1 : 0, err, -1, /*decode=*/true);
         tok_ab_end(1, ok);
         return ok;
     }
@@ -22217,7 +22302,7 @@ struct Model::Impl {
 
     // the window's plan, in window order (the indexer's and the candidate source's sizes carry from window to window)
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
-    void plan_window(int64_t p0, int T, WinPlan& wp) {
+    void plan_window(int64_t p0, int T, WinPlan& wp, bool decode = false) {
         wp.par = par;
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
@@ -22246,7 +22331,7 @@ struct Model::Impl {
             wp.seq[il] = 0;
             if (wp.async && !host_free(l) && !away(il)) {
                 wp.seq[il] = ++seq_issued;
-                layer_of[wp.seq[il] % kRing].store(il, std::memory_order_release);
+                layer_of[wp.seq[il] % kRing].store(il | (decode ? kDecodeLaneRequest : 0), std::memory_order_release);
             }
         }
     }
@@ -22355,7 +22440,7 @@ struct Model::Impl {
         return true;
     }
 
-    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1) {
+    bool forward(const int* tk, int T, int logits_rows, std::string& err, int seed_rows = -1, bool decode = false) {
 #if defined(MAYA_USE_HIP) || defined(DS4_CUDA_PEER_AR)
         if (peer_ar_failed.load(std::memory_order_relaxed)) {
             err = "peer all-reduce failed; model reload required";
@@ -22400,7 +22485,7 @@ struct Model::Impl {
         for (int t = 0; t < T; ++t)   // (h_emb is written again by the next window, after this one's last sync)
             std::memcpy(h_emb + (size_t) t * D, emb_row(p0 + t, tk[t]), (size_t) D * 2);
         wplan.nrow = 0;
-        plan_window(p0, T, wplan);
+        plan_window(p0, T, wplan, decode);
         if (helper_n > 0 && wplan.async) helper_window(T, wplan);   // (DS4_HELPER: its share, in seq order)
         static const bool prof_any_t = std::getenv("DS4_PROF_T") != nullptr;   // (DS4_PROF_T: the verify windows too)
         prof_window = prof_on && (T == 1 || prof_any_t);

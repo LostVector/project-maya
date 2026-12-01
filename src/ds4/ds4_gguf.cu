@@ -866,6 +866,75 @@ __global__ void __launch_bounds__(kThreads) mx_gate_up_kernel(const MxArgs a) {
     }
 }
 
+// Match the local CPU lane's MXFP4 gate/up reduction and SwiGLU rounding.
+__device__ __forceinline__ float mx_sum_cpu_order(float v) {
+    v += maya_lane_xor<1>(v);
+    v += maya_lane_xor<4>(v);
+    v += maya_lane_xor<2>(v);
+    return v;
+}
+__device__ __forceinline__ float mx_cpu_order_swiglu(float g, float u, float limit) {
+    if (limit > 0.0f) {
+        g = fminf(g, limit);
+        u = fminf(fmaxf(u, -limit), limit);
+    }
+    const float e = static_cast<float>(exp(-static_cast<double>(g)));
+    return __fmul_rn(__fdiv_rn(g, __fadd_rn(1.0f, e)), u);
+}
+template <int NE>
+__global__ void __launch_bounds__(kThreads) mx_gate_up_cpu_order_kernel(const MxArgs a) {
+    pdl_wait();
+    pdl_trigger();
+    __shared__ int es[NE], xr[NE];
+    const uint8_t* blob;
+    int m0, m1;
+    if (!mx_group(a, blockIdx.y, blob, m0, m1)) return;   // (uniform)
+    const int row = blockIdx.x * (kThreads / 8) + (threadIdx.x >> 3), lane = threadIdx.x & 7;
+    const size_t rb = mx_row_bytes(a.n_embd);
+    const uint8_t* g = blob + a.tr[0] + (size_t) row * rb;
+    const uint8_t* u = blob + a.tr[1] + (size_t) row * rb;
+    const int nb = a.n_embd / kMxBlock;
+    for (int mm = m0; mm < m1; mm += NE) {
+        const int ne = min(NE, m1 - mm);
+        __syncthreads();
+        if ((int) threadIdx.x < ne) {
+            const int e = a.grp_ptr != nullptr ? a.grp_ent[mm + threadIdx.x] : mm + threadIdx.x;
+            es[threadIdx.x] = e;
+            xr[threadIdx.x] = a.grp_ptr != nullptr ? e >> 3 : 0;
+        }
+        __syncthreads();
+        if (row >= a.n_ff) continue;
+        float ag[NE], au[NE];
+#pragma unroll
+        for (int i = 0; i < NE; ++i) ag[i] = au[i] = 0.0f;
+        for (int b0 = 0; b0 < nb; b0 += 8) {
+            const int b = b0 + lane;
+            if (b >= nb) continue;
+            uint4 qg, qu;
+            const uint32_t eg = mx_words_g(g + (size_t) b * kMxBytes, qg);
+            const uint32_t eu = mx_words_g(u + (size_t) b * kMxBytes, qu);
+            const float dg = e8m0_half(eg), du = e8m0_half(eu);
+#pragma unroll
+            for (int i = 0; i < NE; ++i)
+                if (i < ne) {
+                    const int4* xp = (const int4*) (a.xq + (size_t) xr[i] * a.n_embd + (size_t) b * kMxBlock);
+                    const int4 xa = xp[0], xb = xp[1];
+                    const float dx = a.xd[(size_t) xr[i] * nb + b];
+                    ag[i] = fmaf(dg * dx, (float) mx_dot(qg, xa, xb), ag[i]);
+                    au[i] = fmaf(du * dx, (float) mx_dot(qu, xa, xb), au[i]);
+                }
+        }
+#pragma unroll
+        for (int i = 0; i < NE; ++i)
+            if (i < ne) {
+                const float gv = mx_sum_cpu_order(ag[i]), uv = mx_sum_cpu_order(au[i]);
+                if (lane == 0)
+                    a.h[(size_t) es[i] * a.n_ff + row] =
+                        mx_cpu_order_swiglu(gv, uv, a.limit);
+            }
+    }
+}
+
 // grid (n_embd / 8, groups): a warp a row of the down for NE entries a pass, against their int8 h -> part
 template <int NE, bool ST>
 __global__ void __launch_bounds__(kThreads) mx_down_kernel(const MxArgs a) {
@@ -2119,7 +2188,7 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
-bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
+bool win_experts(const x3::WinArgs& a, cudaStream_t s, bool cpu_order) {
     if (a.T < 1 || a.T > kMaxEnt || !mx_geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {
         std::fprintf(stderr, "ds4 gguf win_experts: not covered (T %d)\n", a.T);
@@ -2159,7 +2228,13 @@ bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
         ia.hd = sc->hd;
     }
     (mx_gu ? q8_quant : iq_act_quant)(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
-    if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
+    if (mx_gu && cpu_order) {
+        const dim3 grid((unsigned) ((a.n_ff + kThreads / 8 - 1) / (kThreads / 8)), (unsigned) groups);
+        if (a.T <= 1) pdl_launch(mx_gate_up_cpu_order_kernel<1>, grid, kThreads, 0, s, m);
+        else if (a.T <= 4) pdl_launch(mx_gate_up_cpu_order_kernel<4>, grid, kThreads, 0, s, m);
+        else if (a.T <= 8) pdl_launch(mx_gate_up_cpu_order_kernel<8>, grid, kThreads, 0, s, m);
+        else pdl_launch(mx_gate_up_cpu_order_kernel<16>, grid, kThreads, 0, s, m);
+    } else if (mx_gu) launch_groups<GateUpK>(m, a.n_ff, groups, a.T, s);
     else iq::gate_up(ia, groups, a.T, s);
     // (rows of picks not on the device: unused)
     (mx_d ? q8_quant : iq_act_quant)(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);

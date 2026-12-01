@@ -244,3 +244,22 @@ For the three-R9700 Q4 XL profile, `MAYA_DS4_RESUMED_BATCH_MIN=64` opts
 into batching 64–128 fresh tokens on an idle text turn that reuses a
 prefix. The setting applies when the remaining suffix fits into one
 scheduler piece. Set it in the engine's `env` before startup.
+
+### Evo-x2 decode expert offload
+
+For an opt-in Q4 XL research run on `rk-ai-1`, use `rk-evo-x2` as the
+TCP decode worker with the verified 96 GiB expert selection (5,482
+experts) and `MAYA_DS4_USB4_TIMEOUT_US=12000`. Use the shared map built
+from the lead's exact Q4_K_XL pack and the Evo's link-local address on
+the direct USB4 connection. Start the worker before Maya. See the
+[decode worker setup](DS4-TCP-DECODE.md).
+
+The matched research runs kept local prefill and placed part of CPU
+decode on the Evo. Verify both primary GPU upstream ports at Gen5 ×8
+when repeating the local benchmark. Link training has previously left
+the second rank at Gen4 ×8 after a boot.
+
+This fork build applies one `--reserve-mib` value across the GPUs.
+The earlier research build's per-GPU reserve override was local to
+that experiment. Check the lead's minimum free VRAM when qualifying
+a profile for serving.
