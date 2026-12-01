@@ -1050,6 +1050,7 @@ constexpr int BM = 64, BN = 64, TM = 4, TN = 4;
 static_assert((BM / TM) * (BN / TN) == kThreads, "one output tile a thread");
 
 struct SetK {
+    const unsigned long long* resident_groups;
     const uint8_t* wbase;
     size_t stride;
     size_t tr[3];
@@ -1505,6 +1506,10 @@ __global__ void __launch_bounds__(kThreads) mx_set_fp8_wmma_kernel(const SetK a)
     __builtin_trap();
 #endif
 }
+
+#if defined(MAYA_USE_HIP)
+#include "ds4_usb4_prefill_fp8.cuh"
+#endif
 
 int fp8_wmma_mode() {
     static const int mode = [] {
@@ -2415,5 +2420,34 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
     }
     check("set_down");
 }
+
+#if defined(MAYA_USE_HIP)
+bool usb4_prefill_compatible() { return tc_ok() && fp8_wmma_mode() == 2; }
+
+void resident_prefill(const x3::SetArgs& sa, const float* x, const int* rows, uint16_t* hidden,
+                      float* partial, cudaStream_t stream) {
+    SetK args{};
+    args.resident_groups = sa.eptr;
+    for (int role = 0; role < 3; ++role) args.tr[role] = sa.lay.trellis[role];
+    args.bounds = sa.bounds;
+    args.n_embd = sa.n_embd;
+    args.n_ff = sa.n_ff;
+    args.limit = sa.limit;
+    args.xf = x;
+    args.idx = rows;
+    args.ldx = sa.n_embd;
+    args.h = reinterpret_cast<__half*>(hidden);
+    args.ldo = sa.n_ff;
+
+    const int tiles = (sa.max_rows + 15) / 16;
+    pdl_launch((mx_set_fp8_compact_kernel<true>), dim3(tiles, sa.n_ff / 32, sa.n_exp), 64, 0, stream, args);
+    args.xh = reinterpret_cast<const __half*>(hidden);
+    args.ldx = sa.n_ff;
+    args.y = partial;
+    args.ldo = sa.n_embd;
+    pdl_launch((mx_set_fp8_compact_kernel<false>), dim3(tiles, sa.n_embd / 32, sa.n_exp), 64, 0, stream, args);
+    check("resident_prefill");
+}
+#endif
 
 }  // namespace maya::ds4::gguf

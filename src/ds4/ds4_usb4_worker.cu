@@ -1,6 +1,7 @@
 #include "ds4_usb4_worker.hpp"
 
 #include "ds4_gguf.cuh"
+#include "ds4_kernels.cuh"
 
 #include <openssl/evp.h>
 
@@ -46,7 +47,8 @@ class Experts {
     std::vector<std::unique_ptr<Device<uint8_t>>> slabs_;
     std::vector<uint8_t*> resident_;
     Device<unsigned long long> plan_{entries}, groups_{entries};
-    Device<int> starts_{entries + 1}, indices_{entries}, count_{1};
+    Device<int> starts_{entries + 1}, indices_{entries}, count_{1}, input_rows_{entries}, output_rows_{entries};
+    Device<uint16_t> prefill_hidden_{entries * wire::feed_forward};
     Device<float> scales_{entries}, input_{activations}, hidden_{entries * wire::feed_forward},
         partial_{entries * wire::dimension}, output_{activations};
 
@@ -90,7 +92,7 @@ public:
     }
 
     bool compute(uint32_t rows, std::vector<wire::Pick>& picks,
-                 const std::vector<float>& input, std::vector<float>& output) {
+                 const std::vector<float>& input, std::vector<float>& output, bool prefill) {
         std::array<unsigned long long, entries> plan{}, groups{};
         std::array<float, entries> scales{};
         std::array<int, entries + 1> starts{};
@@ -143,7 +145,30 @@ public:
         args.n_ff = wire::feed_forward;
         args.limit = wire::swiglu_limit;
         args.T = int(rows);
-        if (!gg::win_experts(args, stream, /*cpu_order=*/true))
+        if (prefill) {
+            std::array<int, entries> rows_by_pick{}, position{};
+            position.fill(-1);
+            for (int i = 0; i < index_count; ++i) {
+                rows_by_pick[i] = indices[i] / stride;
+                position[indices[i]] = i;
+            }
+            input_rows_.upload(rows_by_pick.data(), index_count, stream);
+            output_rows_.upload(position.data(), rows * stride, stream);
+            maya::kernels::exl3::SetArgs set{};
+            set.eptr = groups_.data;
+            set.lay = args.lay;
+            set.n_exp = group_count;
+            set.n_embd = wire::dimension;
+            set.n_ff = wire::feed_forward;
+            set.limit = wire::swiglu_limit;
+            set.bounds = starts_.data;
+            for (int i = 0; i < group_count; ++i)
+                set.max_rows = std::max(set.max_rows, starts[i+1] - starts[i]);
+            gg::resident_prefill(set, input_.data, input_rows_.data, prefill_hidden_.data, partial_.data, stream);
+            check(cudaMemsetAsync(output_.data, 0, output.size() * sizeof(float), stream));
+            maya::ds4::moe_combine(output_.data, partial_.data, output_rows_.data, scales_.data,
+                                  rows, wire::picks_per_row, 0, index_count, wire::dimension, stream);
+        } else if (!gg::win_experts(args, stream, /*cpu_order=*/true))
             throw std::runtime_error("remote decode kernel rejected the expert job");
         check(cudaMemcpyAsync(output.data(), output_.data, output.size() * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
@@ -152,12 +177,12 @@ public:
     }
 };
 
-void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map) {
+void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map, bool prefill) {
     std::array<char, 64> digest{};
     const auto handshake_deadline = wire::Clock::now() + 2s;
     if (!socket.read(digest.data(), digest.size(), handshake_deadline) ||
         std::string_view(digest.data(), digest.size()) != map.digest ||
-        !socket.write("K", 1, handshake_deadline)) return;
+        !socket.write(prefill ? "P" : "K", 1, handshake_deadline)) return;
 
     std::vector<wire::Pick> picks;
     std::vector<float> input, output;
@@ -173,7 +198,7 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
         if (!socket.read(picks.data(), picks.size() * sizeof(wire::Pick), deadline) ||
             !socket.read(input.data(), input.size() * sizeof(float), deadline)) return;
         const auto start = wire::Clock::now();
-        if (!experts.compute(request.rows, picks, input, output)) return;
+        if (!experts.compute(request.rows, picks, input, output, prefill)) return;
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(wire::Clock::now() - start).count();
         const wire::Reply reply{request.sequence, request.rows, uint64_t(elapsed)};
         if (!socket.write(&reply, sizeof(reply), deadline) ||
@@ -181,18 +206,26 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
     }
 }
 
-void serve(const char* bind, const char* port, const char* weights, const char* manifest) {
+void serve(const char* bind, const char* port, const char* weights, const char* manifest, bool prefill) {
     sockaddr_in6 target{};
     if (!wire::address(target, bind, port))
         throw std::runtime_error("expected a link-local IPv6 address on thunderbolt0 and a valid port");
     wire::Manifest map;
     if (!map.read(manifest)) throw std::runtime_error("invalid expert manifest");
 
+    if (prefill) {
+        int device;
+        hipDeviceProp_t properties{};
+        check(hipGetDevice(&device));
+        check(hipGetDeviceProperties(&properties, device));
+        if (std::strncmp(properties.gcnArchName, "gfx1151", 7) != 0)
+            throw std::runtime_error("prefill mode requires a gfx1151 worker");
+    }
     Experts experts;
     experts.load(weights, map);
     std::vector<wire::Pick> warm{{0, 0, 0, 1.0f}};
     std::vector<float> zero(wire::dimension), output(zero.size());
-    if (!experts.compute(1, warm, zero, output)) throw std::runtime_error("decode kernel warmup failed");
+    if (!experts.compute(1, warm, zero, output, prefill)) throw std::runtime_error("decode kernel warmup failed");
 
     wire::Socket listener(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
     const int enabled = 1;
@@ -207,18 +240,19 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
         if (fd < 0) throw std::runtime_error(std::strerror(errno));
         wire::Socket peer(fd);
         if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) == 0)
-            serve_peer(peer, experts, map);
+            serve_peer(peer, experts, map, prefill);
     }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-    if (argc != 5) {
-        std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights> <expert-map>\n", argv[0]);
+    const bool prefill = argc == 6 && std::strcmp(argv[5], "--prefill") == 0;
+    if (argc != 5 && !prefill) {
+        std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights> <expert-map> [--prefill]\n", argv[0]);
         return 2;
     }
     try {
-        serve(argv[1], argv[2], argv[3], argv[4]);
+        serve(argv[1], argv[2], argv[3], argv[4], prefill);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "maya-ds4-tcp-worker: %s\n", error.what());

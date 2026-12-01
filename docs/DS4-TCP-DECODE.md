@@ -74,3 +74,31 @@ existing local path. Speculative target verification can use offload.
 Run the host-only regression with `ctest -R ds4_tcp_decode_test` from
 a tests-enabled build. It covers normal replies, truncated replies,
 wrong sequence IDs, nonfinite results and send failure.
+
+## Experimental prefill worker
+
+The same export format can be used for prefill. Start the worker on
+a dedicated port with the prefill arithmetic selected:
+
+```sh
+build-worker/maya-ds4-tcp-worker fe80::1234 45582 /path/to/experts.bin /path/to/experts.map --prefill
+export MAYA_DS4_EVO_PP_PEER=fe80::1234
+export MAYA_DS4_EVO_PP_PORT=45582
+export MAYA_DS4_EVO_PP_MAP=/path/to/experts.map
+```
+
+Prefill uses a gfx1151 worker and two RDNA4 tensor-parallel ranks on
+the lead with MXFP4 experts, the E8M0 FP8 prefill mode and pinned
+packed expert shards. It can offload lightly routed experts whose
+uploads have yet to be submitted on either rank. Both ranks retain
+their local weights. On a failed RPC, both recompute the selected
+shards before continuing, and later work stays local. Prefill and
+decode have independent connections. A worker process serves one mode,
+and its handshake rejects a connection configured for the other mode.
+
+The connection gives each frame a 24 ms deadline. Set
+`MAYA_DS4_EVO_PP_TIMEOUT_US` to override it. Prefill reuses a pinned
+host activation buffer per active chunk when possible. Set
+`MAYA_DS4_EVO_PP_PINNED=0` to compare pageable staging, or set
+`MAYA_DS4_EVO_PP_TRACE=1` to record the staging and join timings.
+Both wire directions use FP32.

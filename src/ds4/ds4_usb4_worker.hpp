@@ -146,10 +146,13 @@ public:
     // Used by the transport test with an already connected socket.
     explicit Worker(int fd) : socket_(fd) {}
 
-    bool open(const char* peer, const char* port, const char* map) {
+    bool open(const char* peer, const char* port, const char* map,
+              const char* timeout_option = "MAYA_DS4_USB4_TIMEOUT_US", char mode = 'K') {
         sockaddr_in6 target{};
         if (!peer || !port || !map || !address(target, peer, port) || !manifest_.read(map)) return false;
-        if (const char* configured = std::getenv("MAYA_DS4_USB4_TIMEOUT_US")) {
+        prefill_ = mode == 'P';
+        if (prefill_) timeout_ = std::chrono::microseconds(24000);
+        if (const char* configured = std::getenv(timeout_option)) {
             char* tail = nullptr;
             const long value = std::strtol(configured, &tail, 10);
             if (tail == configured || *tail || value < 100 || value > 100000) return false;
@@ -171,7 +174,7 @@ public:
         }
         char reply = 0;
         if (!socket_.write(manifest_.digest.data(), manifest_.digest.size(), deadline) ||
-            !socket_.read(&reply, 1, deadline) || reply != 'K') return fail();
+            !socket_.read(&reply, 1, deadline) || reply != mode) return fail();
         return true;
     }
 
@@ -198,7 +201,8 @@ public:
         sequence_ = seq;
         rows_ = header.rows;
         deadline_ = Clock::now() + timeout_;
-        const auto send_deadline = std::min(deadline_, Clock::now() + std::chrono::microseconds(250));
+        const auto send_deadline = prefill_ ? deadline_ :
+            std::min(deadline_, Clock::now() + std::chrono::microseconds(250));
         if (!socket_.write(frame_.data(), frame_.size(), send_deadline)) return fail("send");
         pending_ = true;
         return true;
@@ -219,14 +223,15 @@ public:
 
 private:
     bool fail(const char* stage = nullptr) {
-        if (stage) std::fprintf(stderr, "ds4: USB4 decode fallback seq=%u rows=%u stage=%s\n", sequence_, rows_, stage);
+        if (stage) std::fprintf(stderr, "ds4: USB4 %s fallback seq=%u rows=%u stage=%s\n",
+                                prefill_ ? "prefill" : "decode", sequence_, rows_, stage);
         socket_.reset();
         pending_ = false;
         return false;
     }
     Socket socket_;
     Manifest manifest_;
-    bool pending_ = false;
+    bool pending_ = false, prefill_ = false;
     uint32_t sequence_ = 0, rows_ = 0;
     std::chrono::microseconds timeout_{12000};
     Clock::time_point deadline_{};
