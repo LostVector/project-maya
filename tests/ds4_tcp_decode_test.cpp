@@ -58,8 +58,10 @@ void exercise_newest_connection() {
     auto active = sessions.next();
     auto blocked = std::async(std::launch::async, [&] {
         char value;
-        return active->read(&value, 1, wire::Clock::now() + 1s);
+        return active->ready(POLLIN, wire::Clock::time_point::max()) &&
+               active->read(&value, 1, wire::Clock::now() + 1s);
     });
+    expect(blocked.wait_for(25ms) == std::future_status::timeout, "the idle reader must remain waiting");
     sessions.submit(std::move(skipped_server));
     sessions.submit(std::move(new_server));
     expect(blocked.wait_for(250ms) == std::future_status::ready && !blocked.get(),

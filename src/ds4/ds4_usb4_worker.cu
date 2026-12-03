@@ -184,7 +184,8 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
 
     std::vector<wire::Pick> picks;
     std::vector<float> input, output;
-    while (socket.ready(POLLIN, wire::Clock::now() + 180s)) {
+    // Keep an idle session until TCP closes it or a newer session supersedes it.
+    while (socket.ready(POLLIN, wire::Clock::time_point::max())) {
         wire::Request request{};
         const auto deadline = wire::Clock::now() + 2s;
         if (!socket.read(&request, sizeof(request), deadline) || request.tag != wire::magic ||
