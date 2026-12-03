@@ -38,6 +38,18 @@ int main() {
             CHECK(d::prompt_by_length(8192, m));
         }
     }
+    {
+        CHECK(d::resumed_batch_max(nullptr, 64, 8192) == 128);
+        CHECK(d::resumed_batch_max("511", 64, 8192) == 511);
+        CHECK(d::resumed_batch_max("64", 64, 8192) == 64);
+        CHECK(d::resumed_batch_max("63", 64, 8192) == 128);
+        CHECK(d::resumed_batch_max("256", 64, 256) == 256);
+        CHECK(d::resumed_batch_max("257", 64, 256) == 128);
+        CHECK(d::resumed_batch_max("511", 64, 0) == 128);
+        CHECK(d::resumed_batch_max("511x", 64, 8192) == 128);
+        CHECK(d::resumed_batch_max("", 64, 8192) == 128);
+        CHECK(d::resumed_batch_max("9999999999999999999999", 64, 8192) == 128);
+    }
     {   // the chunk fallback: halves in whole 16s down to 256, then windows (0)
         CHECK(d::chunk_fallback(16384) == 8192);
         CHECK(d::chunk_fallback(4096) == 2048);

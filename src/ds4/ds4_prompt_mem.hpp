@@ -30,6 +30,17 @@ inline int prompt_pick_length(const char* v) {
 }
 inline bool prompt_by_length(int tokens, int flow_min) { return tokens >= flow_min; }
 
+constexpr int kResumedBatchDefaultMax = 128;
+
+inline int resumed_batch_max(const char* value, int min, int chunk) {
+    if (value == nullptr) return kResumedBatchDefaultMax;
+    char* end = nullptr;
+    const long max = std::strtol(value, &end, 10);
+    return end != value && *end == '\0' && max >= std::max(2, min) && max <= chunk
+               ? (int) max
+               : kResumedBatchDefaultMax;
+}
+
 // ---- the chunk buffers that do not fit: the next chunk to try - half (whole 16s), and 0 (windows of 16) below 256
 constexpr int kChunkFloor = 256;
 inline int chunk_fallback(int chunk) {

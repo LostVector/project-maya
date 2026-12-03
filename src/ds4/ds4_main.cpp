@@ -24,6 +24,7 @@
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
+#include "ds4_prompt_mem.hpp"
 #include "ds4_gguf.cuh"       // (--pack-info: the types the kernels take, asked of them)
 #include "ds4_iq.cuh"
 #include "ds4_model.hpp"
@@ -789,6 +790,17 @@ std::vector<int> g_vram_gpus;   // --gpus (empty: every visible GPU): the cards 
 
 int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float conf_min, const std::string& pack,
           Lookup* lk, DraftCost* dc) {
+    const int resumed_batch_min = [] {
+        const char* value = ds4_env("DS4_RESUMED_BATCH_MIN");
+        if (value == nullptr) return 0;
+        char* end = nullptr;
+        const long min = std::strtol(value, &end, 10);
+        return end != value && *end == '\0' && min >= 2 && min <= maya::ds4::kResumedBatchDefaultMax ? (int) min : 0;
+    }();
+    const int resumed_batch_max =
+        maya::ds4::resumed_batch_max(ds4_env("DS4_RESUMED_BATCH_MAX"), resumed_batch_min, m.prompt_chunk());
+    std::fprintf(stderr, "maya ds4 serve: resumed batch min=%d max=%d prefill_chunk=%d\n",
+                 resumed_batch_min, resumed_batch_max, m.prompt_chunk());
     std::vector<int> eos = parse_ids(eos_list);
     // (MAYA_MIXED_FRONT: the first layers here, the rest in a second engine - pictures and log-probabilities are not
     //  carried through it: the server is told there are none, and a request that asks is refused below)
@@ -1525,6 +1537,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         int64_t tail_at = -1;
         double ms_main = 0.0, ms_tail = 0.0;
         bool tail_batched = false;
+        size_t window_rows = 0, batched_rows = 0, picker_rows = 0;
     };
     // MAYA_DS4_RESTORE_TAIL_AUTO (1): the tail point is left out where its cost is measured higher than reading its
     // tokens again; 0: kept on every read that reaches it, as before
@@ -1769,13 +1782,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const char* v = ds4_env("DS4_BATCH_MARKED_TAIL");
             return v != nullptr && std::strcmp(v, "1") == 0;
         }();
-        static const int resumed_batch_min = [] {
-            const char* value = ds4_env("DS4_RESUMED_BATCH_MIN");
-            if (value == nullptr) return 0;
-            char* end = nullptr;
-            const long min = std::strtol(value, &end, 10);
-            return end != value && *end == '\0' && min >= 2 && min <= 128 ? (int) min : 0;
-        }();
         m.set_cancel(stop_now);
         std::string err;
         bool ok = true, stopped = false;
@@ -1823,27 +1829,39 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const bool fin = P.done + n == total;
             size_t took = n;   // (fewer: a yield - the model ended the run early, the rest a later piece's)
             const double f0 = P.tail_at >= 0 ? now_ms() : 0.0;   // (TailCost: the run's wall time)
+            const auto record_feed = [&](size_t rows, bool forced = false) {
+                if (!m.last_feed_batched()) P.window_rows += rows;
+                else if (forced) P.batched_rows += rows;
+                else P.picker_rows += rows;
+            };
             if (!inner.empty()) {
                 ok = m.feed_marks(r.ids.data() + P.done, (int) n, fin ? 1 : 0, fin ? 1 : -1, inner, err);
                 if (ok) {
                     took = (size_t) m.fed();
+                    record_feed(took);
                     if (!fin && inner.front().first < (int64_t) (P.done + took)) P.tail_batched = true;
                 }
                 // (the points the read went past: kept by it)
                 while (ok && P.next_cut < P.cuts.size() && (size_t) P.cuts[P.next_cut].pos < P.done + took) ++P.next_cut;
             } else if (fin && last_window) {
                 ok = (n < 2 || m.feed(r.ids.data() + P.done, (int) n - 1, 0, err));
+                if (ok && n >= 2) record_feed((size_t) m.fed());
                 if (ok && n >= 2 && (size_t) m.fed() < n - 1) took = (size_t) m.fed();
                 else {
                     if (ok) m.checkpoint(1);
                     ok = ok && m.feed(r.ids.data() + P.done + n - 1, 1, 1, err);
+                    if (ok) record_feed(1);
                 }
             } else {
                 const bool resumed_batch = resumed_batch_min > 0 && !last_window && fin && idle && !in.queued() &&
-                    P.pics.empty() && P.from > 0 && P.done == P.from && n >= (size_t) resumed_batch_min && n <= 128;
+                    P.pics.empty() && P.from > 0 && P.done == P.from && n >= (size_t) resumed_batch_min &&
+                    n <= (size_t) resumed_batch_max;
                 ok = fin ? m.feed_mark(r.ids.data() + P.done, (int) n, 1, 1, err, resumed_batch)
                          : m.feed(r.ids.data() + P.done, (int) n, 0, err, (int) (upto - P.done - n));
-                if (ok) took = (size_t) m.fed();
+                if (ok) {
+                    took = (size_t) m.fed();
+                    record_feed(took, resumed_batch);
+                }
             }
             if (ok && P.tail_at >= 0 && !P.tail_batched) {
                 const bool after = P.done >= (size_t) P.tail_at;
@@ -1909,7 +1927,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }
         return true;
     };
-    const auto prompt_end = [&](Prompt& P) {
+    const auto prompt_end = [&](Prompt& P, const std::string& tag) {
+        std::fprintf(stderr, "maya ds4 serve: prompt route%s window_rows=%zu batched_rows=%zu picker_rows=%zu\n",
+                     tag.c_str(), P.window_rows, P.batched_rows, P.picker_rows);
         {   // one line a prompt: the tokens read, the time, and the free VRAM before and after (issues #648, #438)
             const std::string vt = maya::core::vram_mark_text(P.v0, maya::core::vram_mark(g_vram_gpus));
             if (!vt.empty())
@@ -1932,7 +1952,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
                                Prompt& P) -> bool {
         if (!prompt_begin(r, geni, tag, P) || !prompt_piece(r, tag, stop_now, P, r.ids.size(), true)) return false;
-        prompt_end(P);
+        prompt_end(P, tag);
         return true;
     };
     const bool multi = m.seq_count() > 1;
@@ -2276,7 +2296,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         };
         // its prompt read: its first token picked, and it writes from the next turn on
         const auto start_answer = [&](Act& a) {
-            prompt_end(a.P);
+            prompt_end(a.P, " " + std::to_string(a.r.rid));
             a.reading = false;
             a.t1 = now_ms();
             a.sd = m.stats();
