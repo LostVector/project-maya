@@ -16505,6 +16505,7 @@ struct Model::Impl {
                     }
                 };
 #if defined(__linux__) && defined(MAYA_USE_HIP)
+                if (lane_route & kDecodeLaneRequest) usb4_worker.refresh();
                 if (usb4_worker.available() && (lane_route & kDecodeLaneRequest) &&
                     !l.mtp && l.nm > 1 && !lane_par && l.lay.fmt == gg::kFmtMXFP4 &&
                     g.dim == usb4::Worker::dimension && g.ff == usb4::Worker::feed_forward &&

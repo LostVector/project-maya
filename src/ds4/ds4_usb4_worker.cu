@@ -1,4 +1,5 @@
 #include "ds4_usb4_worker.hpp"
+#include "ds4_usb4_sessions.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_kernels.cuh"
@@ -7,6 +8,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <thread>
 
 namespace {
 namespace gg = maya::ds4::gguf;
@@ -178,15 +180,11 @@ public:
 };
 
 void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map, bool prefill) {
-    std::array<char, 64> digest{};
-    const auto handshake_deadline = wire::Clock::now() + 2s;
-    if (!socket.read(digest.data(), digest.size(), handshake_deadline) ||
-        std::string_view(digest.data(), digest.size()) != map.digest ||
-        !socket.write(prefill ? "P" : "K", 1, handshake_deadline)) return;
+    if (!wire::accept_placement(socket, map.digest, prefill ? 'P' : 'K')) return;
 
     std::vector<wire::Pick> picks;
     std::vector<float> input, output;
-    while (socket.ready(POLLIN, wire::Clock::time_point::max())) {
+    while (socket.ready(POLLIN, wire::Clock::now() + 180s)) {
         wire::Request request{};
         const auto deadline = wire::Clock::now() + 2s;
         if (!socket.read(&request, sizeof(request), deadline) || request.tag != wire::magic ||
@@ -204,6 +202,60 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
         if (!socket.write(&reply, sizeof(reply), deadline) ||
             !socket.write(output.data(), output.size() * sizeof(float), deadline)) return;
     }
+}
+
+bool from_thunderbolt(int fd, const sockaddr_in6& peer, const in6_addr& required_local) {
+    if (peer.sin6_family != AF_INET6 || !IN6_IS_ADDR_LINKLOCAL(&peer.sin6_addr)) return false;
+    sockaddr_in6 local{};
+    socklen_t length = sizeof(local);
+    if (getsockname(fd, reinterpret_cast<sockaddr*>(&local), &length) != 0 ||
+        length != sizeof(local) || local.sin6_family != AF_INET6 ||
+        std::memcmp(&local.sin6_addr, &required_local, sizeof(required_local)) != 0) return false;
+    const unsigned index = local.sin6_scope_id ? local.sin6_scope_id : peer.sin6_scope_id;
+    char name[IF_NAMESIZE];
+    return index && if_indextoname(index, name) && std::string_view(name).starts_with("thunderbolt");
+}
+
+void accept_peers(std::stop_token stop, const wire::Socket& listener, const in6_addr& allowed_local,
+                  wire::Sessions& sessions) {
+    try {
+        while (!stop.stop_requested()) {
+            pollfd endpoint{listener.get(), POLLIN, 0};
+            const int ready = poll(&endpoint, 1, 250);
+            if (ready < 0 && errno == EINTR) continue;
+            if (ready < 0) throw std::runtime_error(std::strerror(errno));
+            if (!ready) continue;
+            if (!(endpoint.revents & POLLIN)) throw std::runtime_error("TCP listener poll failure");
+            sockaddr_in6 remote{};
+            socklen_t length = sizeof(remote);
+            wire::Socket peer(accept4(listener.get(), reinterpret_cast<sockaddr*>(&remote), &length,
+                                      SOCK_CLOEXEC | SOCK_NONBLOCK));
+            if (peer.get() < 0) {
+                if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) continue;
+                throw std::runtime_error(std::strerror(errno));
+            }
+            if (length == sizeof(remote) && from_thunderbolt(peer.get(), remote, allowed_local) &&
+                wire::configure_tcp(peer.get()))
+                sessions.submit(std::move(peer));
+        }
+    } catch (const std::exception& err) {
+        std::fprintf(stderr, "maya-ds4-tcp-worker: accept: %s\n", err.what());
+    }
+    sessions.stop();
+}
+
+wire::Socket make_listener(sockaddr_in6 target) {
+    // Binding a wildcard socket keeps the listener alive when the USB4
+    // netdevice disappears. Filter each accepted peer against its current scope.
+    target.sin6_addr = in6addr_any;
+    wire::Socket listener(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP));
+    const int enabled = 1;
+    if (listener.get() < 0 ||
+        setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) != 0 ||
+        setsockopt(listener.get(), IPPROTO_IPV6, IPV6_V6ONLY, &enabled, sizeof(enabled)) != 0 ||
+        ::bind(listener.get(), reinterpret_cast<const sockaddr*>(&target), sizeof(target)) != 0 ||
+        listen(listener.get(), 8) != 0) throw std::runtime_error(std::strerror(errno));
+    return listener;
 }
 
 void serve(const char* bind, const char* port, const char* weights, const char* manifest, bool prefill) {
@@ -227,21 +279,12 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
     std::vector<float> zero(wire::dimension), output(zero.size());
     if (!experts.compute(1, warm, zero, output, prefill)) throw std::runtime_error("decode kernel warmup failed");
 
-    wire::Socket listener(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
-    const int enabled = 1;
-    if (listener.get() < 0 ||
-        setsockopt(listener.get(), SOL_SOCKET, SO_REUSEADDR, &enabled, sizeof(enabled)) != 0 ||
-        ::bind(listener.get(), reinterpret_cast<const sockaddr*>(&target), sizeof(target)) != 0 ||
-        listen(listener.get(), 1) != 0) throw std::runtime_error(std::strerror(errno));
+    auto listener = make_listener(target);
+    wire::Sessions sessions;
+    std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, target.sin6_addr, sessions); });
     std::fprintf(stderr, "Ready on [%s%%thunderbolt0]:%s\n", bind, port);
-    for (;;) {
-        const int fd = accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
-        if (fd < 0 && errno == EINTR) continue;
-        if (fd < 0) throw std::runtime_error(std::strerror(errno));
-        wire::Socket peer(fd);
-        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) == 0)
-            serve_peer(peer, experts, map, prefill);
-    }
+    while (auto peer = sessions.next()) serve_peer(*peer, experts, map, prefill);
+    throw std::runtime_error("TCP accept loop stopped");
 }
 }  // namespace
 

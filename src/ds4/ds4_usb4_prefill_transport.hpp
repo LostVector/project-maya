@@ -74,6 +74,8 @@ public:
             (void)worker_.open(std::getenv("MAYA_DS4_EVO_PP_PEER"),
                                std::getenv("MAYA_DS4_EVO_PP_PORT"),
                                std::getenv("MAYA_DS4_EVO_PP_MAP"), "MAYA_DS4_EVO_PP_TIMEOUT_US", 'P');
+        } else {
+            worker_.refresh();
         }
         return worker_.available();
     }

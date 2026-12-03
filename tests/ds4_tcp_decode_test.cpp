@@ -1,7 +1,9 @@
 #include "../src/ds4/ds4_usb4_prefill_pack.hpp"
+#include "../src/ds4/ds4_usb4_sessions.hpp"
 
 #include <limits>
 #include <stdexcept>
+#include <thread>
 
 namespace wire = maya::ds4::usb4;
 using namespace std::chrono_literals;
@@ -40,6 +42,36 @@ void exercise_prefill_pack() {
     expect(!pack(disagree, bounds, slots, 4, routes, weights, 4, 2, 2) &&
            disagree.skip.empty() && disagree.frames.empty(),
            "inconsistent routing must leave all work local");
+}
+
+void exercise_newest_connection() {
+    auto pair = [] {
+        int fd[2];
+        expect(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, fd) == 0, "session pair");
+        return std::pair{wire::Socket(fd[0]), wire::Socket(fd[1])};
+    };
+    auto [old_client, old_server] = pair();
+    auto [skipped_client, skipped_server] = pair();
+    auto [new_client, new_server] = pair();
+    wire::Sessions sessions;
+    sessions.submit(std::move(old_server));
+    auto active = sessions.next();
+    auto blocked = std::async(std::launch::async, [&] {
+        char value;
+        return active->read(&value, 1, wire::Clock::now() + 1s);
+    });
+    sessions.submit(std::move(skipped_server));
+    sessions.submit(std::move(new_server));
+    expect(blocked.wait_for(250ms) == std::future_status::ready && !blocked.get(),
+           "a newer connection must wake a silent reader");
+    char byte = 'K', received = 0;
+    expect(!skipped_client.read(&received, 1, wire::Clock::now() + 250ms),
+           "the superseded pending connection must close");
+    expect(new_client.write(&byte, 1, wire::Clock::now() + 250ms) &&
+           sessions.next()->read(&received, 1, wire::Clock::now() + 250ms) && received == byte,
+           "consume the newest connection");
+    sessions.stop();
+    expect(!sessions.next(), "a stopped session queue must wake its consumer");
 }
 
 enum class Fault { none, disconnect, wrong_sequence, nonfinite, send_failure };
@@ -103,11 +135,144 @@ void exercise(Fault fault) {
                merges == 0, "subsequent jobs must stay on the recovered CPU path");
     }
 }
+sockaddr_in6 listen_loopback(wire::Socket& listener) {
+    listener.reset(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
+    expect(listener.get() >= 0, "IPv6 loopback socket");
+    sockaddr_in6 endpoint{};
+    endpoint.sin6_family = AF_INET6;
+    endpoint.sin6_addr = in6addr_loopback;
+    expect(bind(listener.get(), reinterpret_cast<const sockaddr*>(&endpoint), sizeof(endpoint)) == 0 &&
+           listen(listener.get(), 2) == 0, "listen on loopback");
+    socklen_t size = sizeof(endpoint);
+    expect(getsockname(listener.get(), reinterpret_cast<sockaddr*>(&endpoint), &size) == 0, "get loopback port");
+
+    return endpoint;
+}
+
+void exercise_reconnect() {
+    wire::Socket listener;
+    const auto endpoint = listen_loopback(listener);
+    wire::Manifest manifest;
+    manifest.digest = std::string(64, 'a');
+    manifest.slots.fill(-1);
+    manifest.slots[7] = 0;
+    manifest.count = 1;
+    const auto server = [&] {
+        const auto accept_stream = [&] {
+            expect(listener.ready(POLLIN, wire::Clock::now() + 3s), "accept deadline");
+            wire::Socket stream(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+            expect(stream.get() >= 0, "accept loopback stream");
+            return stream;
+        };
+        const auto read_job = [](const wire::Socket& stream, uint32_t sequence) {
+            wire::Request request{};
+            wire::Pick pick{};
+            std::vector<float> input(wire::dimension);
+            const auto deadline = wire::Clock::now() + 1s;
+            expect(stream.read(&request, sizeof(request), deadline) && request.sequence == sequence &&
+                   request.rows == 1 && request.picks == 1, "read expected job");
+            expect(stream.read(&pick, sizeof(pick), deadline) &&
+                   stream.read(input.data(), input.size() * sizeof(float), deadline), "read job payload");
+        };
+        auto stale = accept_stream();
+        expect(wire::accept_placement(stale, manifest.digest, 'K'), "initial placement digest");
+        read_job(stale, 42);
+        std::this_thread::sleep_for(80ms);
+        const wire::Reply late{42, 1, 0};
+        (void)stale.write(&late, sizeof(late), wire::Clock::now() + 50ms);
+        stale.reset();
+
+        auto wrong_pack = accept_stream();
+        expect(!wire::accept_placement(wrong_pack, std::string(64, 'b'), 'K'),
+               "a worker with a different placement must reject the reconnect");
+        wrong_pack.reset();
+
+        auto fresh = accept_stream();
+        expect(wire::accept_placement(fresh, manifest.digest, 'K'), "placement revalidated on reconnect");
+        read_job(fresh, 43);
+        const wire::Reply reply{43, 1, 10};
+        const std::vector<float> answer(wire::dimension, 4.0f);
+        const auto deadline = wire::Clock::now() + 1s;
+        expect(fresh.write(&reply, sizeof(reply), deadline) &&
+               fresh.write(answer.data(), answer.size() * sizeof(float), deadline), "write fresh result");
+    };
+    auto server_result = std::async(std::launch::async, server);
+    wire::Worker worker;
+    expect(worker.open_endpoint(endpoint, manifest, 50ms), "initial TCP handshake");
+    expect(worker.slot(0, 7) == 0, "initial placement");
+    const std::vector<wire::Pick> remote{{0, 0, 0, .5f}};
+    const std::vector<int> rows{0}, all{7, 8}, local{8};
+    const std::vector<float> input(wire::dimension);
+    std::vector<std::vector<int>> computed;
+    int merges = 0;
+    auto run = [&](uint32_t sequence) {
+        return wire::complete_decode(worker, sequence, remote, rows, input.data(), wire::dimension, all, local,
+            [&](const auto& picks) { computed.push_back(picks); },
+            [&](const auto& result) { expect(result.front() == 4.0f, "fresh reply payload"); ++merges; });
+    };
+    expect(run(42) == wire::DecodeResult::retry && computed == std::vector{local, all} && merges == 0 &&
+           !worker.available(), "deadline must close the old stream and recompute all picks");
+    expect(run(43) == wire::DecodeResult::local && computed.back() == all,
+           "the affected phase must serve local work while reconnecting");
+    exercise(Fault::none);
+    const auto until = wire::Clock::now() + 3s;
+    while (!worker.available() && wire::Clock::now() < until) {
+        worker.refresh();
+        std::this_thread::sleep_for(5ms);
+    }
+    expect(worker.available() && worker.slot(0, 7) == 0, "fresh stream must restore validated placement");
+    expect(run(43) == wire::DecodeResult::remote && merges == 1,
+           "late reply from disconnected stream must not replace the fresh reply");
+    server_result.get();
+}
+void exercise_flapping() {
+    wire::Socket listener;
+    const auto endpoint = listen_loopback(listener);
+    wire::Manifest manifest;
+    manifest.digest = std::string(64, 'a');
+    auto server = std::async(std::launch::async, [&] {
+        for (int attempt = 0; attempt < 4; ++attempt) {
+            expect(listener.ready(POLLIN, wire::Clock::now() + 3s), "flapping accept deadline");
+            wire::Socket stream(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+            expect(stream.get() >= 0 && wire::accept_placement(stream, manifest.digest, 'K'),
+                   "flapping worker accepts placement");
+            std::vector<char> payload(sizeof(wire::Request) + sizeof(wire::Pick) +
+                                      wire::dimension * sizeof(float));
+            expect(stream.read(payload.data(), payload.size(), wire::Clock::now() + 1s),
+                   "flapping worker receives first request");
+            char extra{};
+            expect(!stream.read(&extra, 1, wire::Clock::now() + 1s), "timed-out client closed the stream");
+        }
+    });
+    wire::Worker worker;
+    expect(worker.open_endpoint(endpoint, manifest, 20ms), "flapping initial connection");
+    const std::vector<wire::Pick> remote{{0, 0, 0, .5f}};
+    const std::vector<int> rows{0};
+    const std::vector<float> input(wire::dimension);
+    const std::array delays{250ms, 500ms, 1000ms};
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        std::vector<float> answer;
+        expect(worker.begin(attempt, remote, rows, input.data(), wire::dimension) &&
+               !worker.finish(answer) && !worker.available(), "first reply times out after every handshake");
+        if (attempt == delays.size()) break;
+        const auto failed_at = wire::Clock::now();
+        while (!worker.available() && wire::Clock::now() < failed_at + 3s) {
+            worker.refresh();
+            std::this_thread::sleep_for(2ms);
+        }
+        expect(worker.available() && wire::Clock::now() - failed_at >= delays[attempt],
+               "handshake alone must not clear the exponential retry delay");
+    }
+    server.get();
+}
 }  // namespace
 
 int main() {
     try {
         exercise_prefill_pack();
+        exercise_reconnect();
+        exercise_flapping();
+        exercise_newest_connection();
         for (auto fault : {Fault::none, Fault::disconnect, Fault::wrong_sequence, Fault::nonfinite, Fault::send_failure})
             exercise(fault);
         return 0;
