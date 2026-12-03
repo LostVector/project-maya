@@ -67,13 +67,21 @@ Start `maya-ds4` normally. All three connection settings are required
 to activate offload. The lead prints the connection outcome and reports
 sent, answered and fallback counts when the CPU lane exits. Following a
 bad reply, timeout or disconnect, it closes the lane and recomputes the
-original CPU job. Restart the lead to reconnect. Prefill, the MTP draft
-lane, and model modes outside the supported expert geometry use the
-existing local path. Speculative target verification can use offload.
+original CPU job. A background handshake reconnects that lane while
+other work continues. The lead re-resolves the Thunderbolt interface
+index and checks carrier before a link-local reconnect. A new connection
+supersedes the prior session on its listener. Worker sessions wait for
+the next request without an idle deadline. TCP keepalive uses a
+two-second idle period, one-second probe interval, three probes and a
+five-second user timeout. The worker still gives active requests two
+seconds. The MTP draft lane and unsupported model geometries use the
+local path. Grouped speculative target verification can use offload.
 
 Run the host-only regression with `ctest -R ds4_tcp_decode_test` from
 a tests-enabled build. It covers normal replies, truncated replies,
-wrong sequence IDs, nonfinite results and send failure.
+wrong sequence IDs, nonfinite results, reconnect, and a superseded
+idle reader. With OpenSSL Crypto available, run `ds4_tcp_weights_test`
+to check segmented weight loading and integrity validation.
 
 ## Experimental prefill worker
 
@@ -93,8 +101,21 @@ packed expert shards. It can offload lightly routed experts whose
 uploads have yet to be submitted on either rank. Both ranks retain
 their local weights. On a failed RPC, both recompute the selected
 shards before continuing, and later work stays local. Prefill and
-decode have independent connections. A worker process serves one mode,
-and its handshake rejects a connection configured for the other mode.
+decode have independent connections and distinct handshakes. Use
+`--prefill-port` to serve both lanes with one resident set. The worker
+serializes use of the shared device buffers. The separate
+`--prefill` mode can still serve prefill alone.
+
+```sh
+build-worker/maya-ds4-tcp-worker fe80::1234 45782 /path/to/weights.segments \
+  /path/to/experts.map --segments --prefill-port 45821
+```
+
+Segment list rows use the format `<sha256> <path>`. Supply the files in
+exact manifest order and split on expert boundaries. Startup verifies
+each segment and the combined digest in the map before either listener
+reports ready. The local R4 serving profile uses one 5,939-expert,
+104 GiB set and the identical map on both hosts.
 
 The connection gives each frame a 24 ms deadline. Set
 `MAYA_DS4_EVO_PP_TIMEOUT_US` to override it. Prefill reuses a pinned
@@ -102,3 +123,12 @@ host activation buffer per active chunk when possible. Set
 `MAYA_DS4_EVO_PP_PINNED=0` to compare pageable staging, or set
 `MAYA_DS4_EVO_PP_TRACE=1` to record the staging and join timings.
 Both wire directions use FP32.
+
+The default prefill admission considers batches of at least 2,048
+rows. Set `MAYA_DS4_EVO_PP_SHORT_MAX_ROWS=1024` to consider batches of
+2–1,024 rows instead. Add `MAYA_DS4_EVO_PP_BALANCE=1` to trim admitted
+short-tail frames until their predicted finish fits the remaining
+local copy window. Both settings apply only when the prefill endpoint
+is configured. Verify routing and model quality for each serving
+profile. See [local R9700 settings](LOCAL-R9700-SETTINGS.md) for the
+RDNA4 lead profile tested with the shared worker.
