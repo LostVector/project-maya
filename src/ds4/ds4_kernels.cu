@@ -1,5 +1,7 @@
 // src/ds4/ds4_kernels.cu - DeepSeek-V4.1's device kernels (see ds4_kernels.cuh).  No fast math here: the rotary
 // angles, the softmaxes and the roundings follow the reference's F32 arithmetic.  A window's token is blockIdx.y.
+#define MAYA_DS4_SPIN_DEVICE_IMPL
+#include "ds4_spin_diagnostics.cuh"
 #include "ds4_kernels.cuh"
 #include "ds4_peer_cuda_compat.cuh"  // (the HIP names the peer all-reduce uses, on CUDA)
 #include "ds4_pdl.cuh"
@@ -2828,7 +2830,9 @@ __global__ void markov_pick_kernel(const unsigned* slots, int nm, unsigned seq, 
     __shared__ float sv[256];
     __shared__ int si[256];
     if ((int) threadIdx.x < nm) {   // (each member's slot read by a thread of its own: host memory, a PCIe round trip each)
+        DS4_SPIN_START(wait, markov_pick);
         while ((int) (*(volatile const unsigned*) (slots + (size_t) threadIdx.x * 4 + 2) - seq) < 0) {
+            DS4_SPIN_POLL(wait, seq, slots + (size_t) threadIdx.x * 4 + 2);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(32);
 #endif
@@ -3229,7 +3233,9 @@ __global__ void publish_kernel(Req* req, int T, unsigned seq, int na0, int na1, 
 __global__ void wait_seq_kernel(const unsigned* seq_ptr, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
+    DS4_SPIN_START(wait, wait_seq);
     while (*(volatile const unsigned*) seq_ptr != seq) {
+        DS4_SPIN_POLL(wait, seq, seq_ptr);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(200);
 #endif
@@ -3245,7 +3251,9 @@ __global__ void __launch_bounds__(256) helper_take_kernel(const Req* req, unsign
     __shared__ int live;
     if (threadIdx.x == 0) {   // (the request in host-mapped memory: read as the host's answers are, volatile)
         unsigned v;
+        DS4_SPIN_START(wait, helper_take);
         while ((int) ((v = *(volatile const unsigned*) &req->seq) - seq) < 0 && *(volatile const unsigned*) quit == 0u) {
+            DS4_SPIN_POLL(wait, seq, &req->seq);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
             __nanosleep(200);
 #endif
@@ -3335,17 +3343,28 @@ __global__ void __launch_bounds__(kThreads) xfer_put_kernel(const Xfer x, unsign
     }
 }
 
+template<unsigned Kind>
 __device__ __forceinline__ void wait_at_least(const unsigned* flag, unsigned seq) {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+    spin_diagnostics::Wait wait(static_cast<spin_diagnostics::Kind>(Kind));
+#endif
     while ((int) (*(volatile const unsigned*) flag - seq) < 0) {
+        DS4_SPIN_POLL(wait, seq, flag);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(100);
 #endif
     }
 }
 
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+#define DS4_WAIT_KIND(kind) static_cast<unsigned>(spin_diagnostics::Kind::kind)
+#else
+#define DS4_WAIT_KIND(kind) 0
+#endif
+
 __global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const unsigned* flag, unsigned seq) {
     pdl_wait();
-    if (threadIdx.x == 0) wait_at_least(flag, seq);
+    if (threadIdx.x == 0) wait_at_least<DS4_WAIT_KIND(xfer_get)>(flag, seq);
     __syncthreads();
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
     xfer_copy(x, true);
@@ -3354,7 +3373,7 @@ __global__ void __launch_bounds__(kThreads) xfer_get_kernel(const Xfer x, const 
 __global__ void wait_flags_kernel(const unsigned* flags, int n, int stride, unsigned seq) {
     pdl_wait();
     if (threadIdx.x != 0) return;
-    for (int i = 0; i < n; ++i) wait_at_least(flags + (size_t) i * stride, seq);
+    for (int i = 0; i < n; ++i) wait_at_least<DS4_WAIT_KIND(wait_flags)>(flags + (size_t) i * stride, seq);
     __threadfence_system();
     pdl_trigger();   // (after the wait, as wait_seq_kernel's)
 }
@@ -3397,7 +3416,7 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least<DS4_WAIT_KIND(ar_rs)>(rflag(threadIdx.x), seq);
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
@@ -3418,7 +3437,7 @@ __global__ void __launch_bounds__(kThreads) ar_rs_kernel(float* x, int n4, float
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least<DS4_WAIT_KIND(ar_rs)>(sflag(threadIdx.x), seq);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) x4[q] = ld_fresh(sum + q);
@@ -3459,7 +3478,7 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) rflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(rflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least<DS4_WAIT_KIND(ar_rs16)>(rflag(threadIdx.x), seq);
     __syncthreads();
     const int c0 = min(hi, lo + mi * cs), c1 = min(hi, c0 + cs);
     for (int q = c0 + threadIdx.x; q < c1; q += blockDim.x) {
@@ -3482,7 +3501,7 @@ __global__ void __launch_bounds__(kThreads) ar_rs16_kernel(float* x, int n4, flo
     __threadfence_system();
     __syncthreads();
     if (threadIdx.x == 0) *(volatile unsigned*) sflag(mi) = seq;
-    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least(sflag(threadIdx.x), seq);
+    if ((int) threadIdx.x < nm && (int) threadIdx.x != mi) wait_at_least<DS4_WAIT_KIND(ar_rs16)>(sflag(threadIdx.x), seq);
     __syncthreads();
     for (int q = lo + threadIdx.x; q < hi; q += blockDim.x)
         if (q < c0 || q >= c1) x4[q] = from_h4(ld_fresh(sum + q));
@@ -3565,7 +3584,7 @@ __global__ void __launch_bounds__(kThreads) ar_sum_kernel(float* x, int n4, cons
     pdl_wait();   // (no pdl_trigger: it waits for the other members mid-kernel - wait_seq_kernel's rule)
     if (threadIdx.x == 0)
         for (int m = 0; m < nm; ++m)
-            if (m != mi) wait_at_least(flags + ((size_t) m * slots + slot) * 32, seq);
+            if (m != mi) wait_at_least<DS4_WAIT_KIND(ar_sum)>(flags + ((size_t) m * slots + slot) * 32, seq);
     __syncthreads();
     for (int q = blockIdx.x * blockDim.x + threadIdx.x; q < n4; q += gridDim.x * blockDim.x) {
         float4 v = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
@@ -3672,7 +3691,7 @@ __global__ void __launch_bounds__(kThreads) ar2_kernel(float* x, int n4, float* 
             if (threadIdx.x == 0) *(volatile unsigned*) flag(mi) = base + (unsigned) k + 1u;
         }
         if (k > 0) {   // sum piece k - 1, once the other member flagged it
-            if (threadIdx.x == 0) wait_at_least(flag(1 - mi), base + (unsigned) k);
+            if (threadIdx.x == 0) wait_at_least<DS4_WAIT_KIND(ar2)>(flag(1 - mi), base + (unsigned) k);
             __syncthreads();
             const int q1 = min(hi, lo + k * kAr2Piece);
             for (int q = lo + (k - 1) * kAr2Piece + (int) threadIdx.x; q < q1; q += blockDim.x) {
@@ -5350,3 +5369,9 @@ void allreduce_host(float* x, int n, const ArGroup& a, const HostReducer& hr, in
 
 }  // namespace maya::ds4
 
+
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+bool maya::ds4::spin_diagnostics::install_core(Record* records, uint64_t ticks) {
+    return install(records, ticks);
+}
+#endif

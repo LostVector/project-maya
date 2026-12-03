@@ -4,6 +4,7 @@
 #ifdef __linux__
 #include <arpa/inet.h>
 #include <net/if.h>
+#include <fcntl.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <sys/socket.h>
@@ -11,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cerrno>
 #include <chrono>
@@ -20,8 +22,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <sstream>
 #include <string>
+#include <string_view>
+#include <system_error>
+#include <utility>
 #include <vector>
 
 namespace maya::ds4::usb4 {
@@ -75,14 +81,27 @@ inline bool address(sockaddr_in6& target, const char* peer, const char* port) {
     target = {};
     target.sin6_family = AF_INET6;
     target.sin6_port = htons(static_cast<uint16_t>(number));
-    target.sin6_scope_id = if_nametoindex("thunderbolt0");
-    return target.sin6_scope_id && inet_pton(AF_INET6, peer, &target.sin6_addr) == 1 &&
-           IN6_IS_ADDR_LINKLOCAL(&target.sin6_addr);
+    return inet_pton(AF_INET6, peer, &target.sin6_addr) == 1 && IN6_IS_ADDR_LINKLOCAL(&target.sin6_addr);
+}
+
+inline bool configure_tcp(int fd) {
+    const int on = 1, idle = 2, interval = 1, probes = 3, timeout_ms = 5000;
+    return setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &on, sizeof(on)) == 0 &&
+           setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &on, sizeof(on)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &idle, sizeof(idle)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &interval, sizeof(interval)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &probes, sizeof(probes)) == 0 &&
+           setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms, sizeof(timeout_ms)) == 0;
 }
 
 class Socket {
 public:
     explicit Socket(int fd = -1) : fd_(fd) {}
+    Socket(Socket&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
+    Socket& operator=(Socket&& other) noexcept {
+        if (this != &other) reset(std::exchange(other.fd_, -1));
+        return *this;
+    }
     Socket(const Socket&) = delete;
     Socket& operator=(const Socket&) = delete;
     ~Socket() { reset(); }
@@ -135,6 +154,23 @@ private:
     int fd_;
 };
 
+inline bool accept_placement(const Socket& stream, std::string_view expected, char mode) {
+    std::array<char, 64> digest{};
+    const auto deadline = Clock::now() + std::chrono::seconds(2);
+    return stream.read(digest.data(), digest.size(), deadline) &&
+           std::string_view(digest.data(), digest.size()) == expected &&
+           stream.write(&mode, 1, deadline);
+}
+
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+struct WorkerDiagnostics {
+    std::atomic<const char*> stage{"disabled"};
+    std::atomic<uint32_t> sequence{0}, rows{0};
+    std::atomic<bool> connected{false}, pending{false}, reconnecting{false};
+    std::atomic<uint64_t> losses{0}, restores{0}, retry_after_ns{0}, next_backoff_ms{0};
+};
+#endif
+
 class Worker {
 public:
     using Pick = usb4::Pick;
@@ -143,39 +179,66 @@ public:
     static constexpr float swiglu_limit = usb4::swiglu_limit;
 
     Worker() = default;
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+    void set_diagnostics(WorkerDiagnostics* diagnostics) { diagnostics_ = diagnostics; }
+#endif
     // Used by the transport test with an already connected socket.
-    explicit Worker(int fd) : socket_(fd) {}
+    explicit Worker(int fd, char mode = 'K') : socket_(fd), mode_(mode) {}
 
     bool open(const char* peer, const char* port, const char* map,
               const char* timeout_option = "MAYA_DS4_USB4_TIMEOUT_US", char mode = 'K') {
         sockaddr_in6 target{};
-        if (!peer || !port || !map || !address(target, peer, port) || !manifest_.read(map)) return false;
-        prefill_ = mode == 'P';
-        if (prefill_) timeout_ = std::chrono::microseconds(24000);
+        Manifest manifest;
+        if (!peer || !port || !map || !address(target, peer, port) || !manifest.read(map)) return false;
+        long timeout = mode == 'P' ? 24000 : 12000;
         if (const char* configured = std::getenv(timeout_option)) {
             char* tail = nullptr;
-            const long value = std::strtol(configured, &tail, 10);
-            if (tail == configured || *tail || value < 100 || value > 100000) return false;
-            timeout_ = std::chrono::microseconds(value);
+            timeout = std::strtol(configured, &tail, 10);
+            if (tail == configured || *tail || timeout < 100 || timeout > 100000) return false;
         }
-        socket_.reset(socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
-        const int fd = socket_.get();
-        if (fd < 0) return false;
-        const int enabled = 1, bytes = 1 << 20;
-        if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &enabled, sizeof(enabled)) != 0 ||
-            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) != 0 ||
-            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) != 0) return fail();
-        const auto deadline = Clock::now() + std::chrono::seconds(2);
-        if (connect(fd, reinterpret_cast<sockaddr*>(&target), sizeof(target)) != 0) {
-            if (errno != EINPROGRESS || !socket_.ready(POLLOUT, deadline)) return fail();
-            int error = 0;
-            socklen_t length = sizeof(error);
-            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error) return fail();
+        return open_endpoint(target, std::move(manifest), std::chrono::microseconds(timeout), mode);
+    }
+
+    // Also used by the TCP loopback fixture with an already scoped address.
+    bool open_endpoint(sockaddr_in6 target, Manifest manifest,
+                       std::chrono::microseconds timeout, char mode = 'K') {
+        target_ = target;
+        manifest_ = std::move(manifest);
+        timeout_ = timeout;
+        mode_ = mode;
+        observe("startup-handshake");
+        if (link_ready()) socket_ = connect_stream(target_, manifest_.digest, mode_);
+        if (!available()) schedule_retry();
+        observe(available() ? "idle" : "backoff");
+        return available();
+    }
+
+    // Called between jobs. A failed or slow handshake runs independently
+    // so its own phase can keep serving local work and the other phase can
+    // keep using its healthy connection.
+    void refresh() {
+        using namespace std::chrono_literals;
+        if (available() || target_.sin6_family != AF_INET6) return;
+        if (reconnect_.valid()) {
+            if (reconnect_.wait_for(0ms) != std::future_status::ready) return;
+            socket_ = reconnect_.get();
+            if (available()) {
+                std::fprintf(stderr, "ds4: USB4 %s connection restored (restores=%llu losses=%llu)\n", phase(),
+                             static_cast<unsigned long long>(++restores_),
+                             static_cast<unsigned long long>(losses_));
+            } else {
+                schedule_retry();
+            }
+            observe(available() ? "idle" : "backoff");
+            return;
         }
-        char reply = 0;
-        if (!socket_.write(manifest_.digest.data(), manifest_.digest.size(), deadline) ||
-            !socket_.read(&reply, 1, deadline) || reply != mode) return fail();
-        return true;
+        if (!link_ready() || Clock::now() < retry_after_) return;
+        try {
+            reconnect_ = std::async(std::launch::async, connect_stream, target_, manifest_.digest, mode_);
+            observe("reconnect");
+        } catch (const std::system_error&) {
+            schedule_retry();
+        }
     }
 
     bool available() const { return socket_.get() >= 0; }
@@ -188,50 +251,149 @@ public:
                const float* input, int stride) {
         if (!available() || pending_ || indices.empty() || indices.size() > max_rows ||
             picks.empty() || picks.size() > indices.size() * picks_per_row || !input || stride < dimension) return false;
+        observe("assemble");
         const Request header{magic, seq, uint32_t(indices.size()), uint32_t(picks.size())};
         const size_t pick_bytes = picks.size() * sizeof(Pick);
-        frame_.resize(sizeof(header) + pick_bytes + sizeof(float) * dimension * indices.size());
+        const size_t row_bytes = dimension * sizeof(float);
+        frame_.resize(sizeof(header) + pick_bytes + row_bytes * indices.size());
         std::memcpy(frame_.data(), &header, sizeof(header));
         std::memcpy(frame_.data() + sizeof(header), picks.data(), pick_bytes);
         char* destination = frame_.data() + sizeof(header) + pick_bytes;
         for (int row : indices) {
-            std::memcpy(destination, input + size_t(row) * stride, dimension * sizeof(float));
-            destination += dimension * sizeof(float);
+            const float* source = input + size_t(row) * stride;
+            std::memcpy(destination, source, row_bytes);
+            destination += row_bytes;
         }
         sequence_ = seq;
         rows_ = header.rows;
         deadline_ = Clock::now() + timeout_;
-        const auto send_deadline = prefill_ ? deadline_ :
+        const auto send_deadline = mode_ == 'P' ? deadline_ :
             std::min(deadline_, Clock::now() + std::chrono::microseconds(250));
+        observe("send");
         if (!socket_.write(frame_.data(), frame_.size(), send_deadline)) return fail("send");
         pending_ = true;
+        observe("await-reply");
         return true;
     }
 
     bool finish(std::vector<float>& result) {
         if (!available() || !pending_) return false;
         Reply reply{};
+        observe("read-header");
         if (!socket_.read(&reply, sizeof(reply), deadline_)) return fail("header");
         if (reply.sequence != sequence_ || reply.rows != rows_) return fail("reply identity");
         result.resize(size_t(rows_) * dimension);
-        if (!socket_.read(result.data(), result.size() * sizeof(float), deadline_)) return fail("payload");
+        observe("read-payload");
+        if (!socket_.read(result.data(), result.size() * sizeof(float), deadline_))
+            return fail("payload");
         if (!std::all_of(result.begin(), result.end(), [](float v) { return std::isfinite(v); }))
             return fail("non-finite reply");
         pending_ = false;
+        if (good_replies_ < replies_to_reset && ++good_replies_ == replies_to_reset)
+            backoff_ = initial_backoff;
+        observe("idle");
         return true;
     }
 
 private:
-    bool fail(const char* stage = nullptr) {
-        if (stage) std::fprintf(stderr, "ds4: USB4 %s fallback seq=%u rows=%u stage=%s\n",
-                                prefill_ ? "prefill" : "decode", sequence_, rows_, stage);
+    static Socket connect_stream(sockaddr_in6 target, const std::string& digest, char mode) {
+        if (IN6_IS_ADDR_LINKLOCAL(&target.sin6_addr)) {
+            target.sin6_scope_id = if_nametoindex("thunderbolt0");
+            if (!target.sin6_scope_id) return Socket{};
+        }
+        Socket stream(socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
+        const int fd = stream.get();
+        if (fd < 0) return Socket{};
+        const int bytes = 1 << 20;
+        if (!configure_tcp(fd) ||
+            setsockopt(fd, SOL_SOCKET, SO_SNDBUF, &bytes, sizeof(bytes)) != 0 ||
+            setsockopt(fd, SOL_SOCKET, SO_RCVBUF, &bytes, sizeof(bytes)) != 0) return Socket{};
+        const auto deadline = Clock::now() + std::chrono::seconds(2);
+        if (connect(fd, reinterpret_cast<sockaddr*>(&target), sizeof(target)) != 0) {
+            if (errno != EINPROGRESS || !stream.ready(POLLOUT, deadline)) return Socket{};
+            int error = 0;
+            socklen_t length = sizeof(error);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0 || error) return Socket{};
+        }
+        char reply = 0;
+        if (!stream.write(digest.data(), digest.size(), deadline) ||
+            !stream.read(&reply, 1, deadline) || reply != mode) return Socket{};
+        return stream;
+    }
+
+    bool link_ready() {
+        if (!IN6_IS_ADDR_LINKLOCAL(&target_.sin6_addr)) return true;
+        const auto now = Clock::now();
+        if (now < next_link_probe_) return carrier_;
+        next_link_probe_ = now + std::chrono::milliseconds(100);
+        const unsigned index = if_nametoindex("thunderbolt0");
+        bool carrier = index != 0;
+        if (carrier) {
+            Socket status(::open("/sys/class/net/thunderbolt0/carrier", O_RDONLY | O_CLOEXEC));
+            char up = 0;
+            if (status.get() >= 0) carrier = ::read(status.get(), &up, 1) == 1 && up == '1';
+        }
+        // Start a new handshake promptly when the link comes back. Ordinary
+        // handshake or frame failures on a stable link retain the R2 backoff.
+        if (carrier && (!carrier_ || index != link_index_)) retry_after_ = now;
+        carrier_ = carrier;
+        link_index_ = index;
+        return carrier;
+    }
+
+    const char* phase() const { return mode_ == 'P' ? "prefill" : "decode"; }
+
+    void schedule_retry() {
+        retry_after_ = Clock::now() + backoff_;
+        backoff_ = std::min(2 * backoff_, std::chrono::milliseconds(30000));
+        observe("backoff");
+    }
+
+    void observe([[maybe_unused]] const char* stage) {
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+        if (!diagnostics_) return;
+        diagnostics_->sequence.store(sequence_, std::memory_order_relaxed);
+        diagnostics_->rows.store(rows_, std::memory_order_relaxed);
+        diagnostics_->connected.store(available(), std::memory_order_relaxed);
+        diagnostics_->pending.store(pending_, std::memory_order_relaxed);
+        diagnostics_->reconnecting.store(reconnect_.valid(), std::memory_order_relaxed);
+        diagnostics_->losses.store(losses_, std::memory_order_relaxed);
+        diagnostics_->restores.store(restores_, std::memory_order_relaxed);
+        diagnostics_->retry_after_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            retry_after_.time_since_epoch()).count(), std::memory_order_relaxed);
+        diagnostics_->next_backoff_ms.store(backoff_.count(), std::memory_order_relaxed);
+        diagnostics_->stage.store(stage, std::memory_order_release);
+#endif
+    }
+
+    bool fail(const char* stage) {
+        std::fprintf(stderr, "ds4: USB4 %s fallback seq=%u rows=%u stage=%s losses=%llu restores=%llu\n",
+                     phase(), sequence_, rows_, stage, static_cast<unsigned long long>(++losses_),
+                     static_cast<unsigned long long>(restores_));
         socket_.reset();
         pending_ = false;
+        good_replies_ = 0;
+        schedule_retry();
         return false;
     }
+
+    static constexpr std::chrono::milliseconds initial_backoff{250};
+    static constexpr unsigned replies_to_reset = 32;
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+    WorkerDiagnostics* diagnostics_ = nullptr;
+#endif
     Socket socket_;
     Manifest manifest_;
-    bool pending_ = false, prefill_ = false;
+    sockaddr_in6 target_{};
+    std::future<Socket> reconnect_;
+    Clock::time_point retry_after_{}, next_link_probe_{};
+    unsigned link_index_ = 0;
+    bool carrier_ = false;
+    std::chrono::milliseconds backoff_{initial_backoff};
+    unsigned good_replies_ = 0;
+    uint64_t losses_ = 0, restores_ = 0;
+    bool pending_ = false;
+    char mode_ = 'K';
     uint32_t sequence_ = 0, rows_ = 0;
     std::chrono::microseconds timeout_{12000};
     Clock::time_point deadline_{};

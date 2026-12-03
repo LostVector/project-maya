@@ -263,21 +263,79 @@ The live log did not record Maya's route per prompt. The new
 `prompt route` line reports rows read through windows, forced batching
 and picker-selected batching, respectively.
 
-### Evo-x2 decode expert offload
+### Evo-x2 R4 serving profile
 
-For an opt-in Q4 XL research run on `rk-ai-1`, use `rk-evo-x2` as the
-TCP decode worker with the verified 96 GiB expert selection (5,482
-experts) and `MAYA_DS4_USB4_TIMEOUT_US=12000`. Use the shared map built
-from the lead's exact Q4_K_XL pack and the Evo's link-local address on
-the direct USB4 connection. Start the worker before Maya. See the
-[decode worker setup](DS4-TCP-DECODE.md).
+The three-R9700 Q4 XL R4 profile uses two TP ranks on GPUs 0 and 1 and
+the shared helper on GPU 2. Keep both primary PCIe paths at Gen5 ×8
+under load. The tested engine starts with `--tp 2 --gpus 0,1,2
+--parallel 2 --prefill-chunk 8192 --max-context 262144 --reserve-mib
+2048 --dspark on --dspark-conf 0.65 --vision on --cpu-threads 8
+--mmap-experts off --threads on --profile-readonly` and the local expert
+profile.
 
-The matched research runs kept local prefill and placed part of CPU
-decode on the Evo. Verify both primary GPU upstream ports at Gen5 ×8
-when repeating the local benchmark. Link training has previously left
-the second rank at Gen4 ×8 after a boot.
+Use the verified 5,939-expert map from the lead's exact Q4_K_XL pack
+(`operator-104gib/lead-map.tsv` in the local research archive). The
+gfx1151 worker loads the same 104 GiB once for FP32 decode on 45782
+and FP32 prefill on 45821. Start it before Maya. Use the Evo's
+link-local address and the same map on each endpoint. Follow the
+[USB4 worker setup](DS4-TCP-DECODE.md) for build and weight integrity
+checks.
 
-This fork build applies one `--reserve-mib` value across the GPUs.
-The earlier research build's per-GPU reserve override was local to
-that experiment. Check the lead's minimum free VRAM when qualifying
-a profile for serving.
+Set these values in the serving engine's environment. Substitute the
+worker address and local paths for the map and state files.
+
+```sh
+HSA_USE_SVM=0
+DS4_SPLIT=40,0
+DS4_DRAFT_GPU=2
+DS4_HELPER=2
+DS4_HELPER_GB=20
+DS4_HELPER_SHARED=1
+DS4_HELPER_CHECK=1
+MAYA_DS4_HELPER_PREFILL=1
+DS4_WARM_CAP_GB=200
+DS4_RECENT=0
+DS4_AHEAD=0
+DS4_SKIP_UNPICKED=1
+MAYA_DS4_TP_GGUF_UNEVEN=1
+MAYA_DS4_MXFP4_PACKED_HOST=1
+DS4_MXFP4_DIRECT_SWAPS=1
+MAYA_DS4_MXFP4_KEEP_CPU=16
+DS4_ENGRAM_THREADS=32
+DS4_CACHE_SUB_RATIO=0
+EXL3_WMMA=1
+EXL3_WMMA_GFX12=1
+EXL3_WMMA_ROWS=16
+DS4_HIP_PEER_AR=1
+DS4_INDEX_TC_GFX12=1
+MAYA_DS4_BATCH_MARKED_TAIL=1
+MAYA_DS4_WATCHDOG_S=120
+MAYA_DS4_ADAPTIVE_PREFILL_MAX=0
+MAYA_DS4_LATE_FILE=/path/to/r4-serving-vram-late.txt
+MAYA_DS4_LT_STORE=/path/to/r4-serving-lt-picks.txt
+MAYA_DS4_SLOT_DIR=/path/to/r4-serving-slots
+MAYA_DS4_USB4_PEER=fe80::1234
+MAYA_DS4_USB4_PORT=45782
+MAYA_DS4_USB4_MAP=/path/to/lead-map.tsv
+MAYA_DS4_USB4_TIMEOUT_US=12000
+MAYA_DS4_EVO_PP_PEER=fe80::1234
+MAYA_DS4_EVO_PP_PORT=45821
+MAYA_DS4_EVO_PP_MAP=/path/to/lead-map.tsv
+MAYA_DS4_EVO_PP_TIMEOUT_US=24000
+MAYA_DS4_EVO_PP_SHORT_MAX_ROWS=1024
+MAYA_DS4_EVO_PP_BALANCE=1
+MAYA_DS4_RESUMED_BATCH_MIN=64
+MAYA_DS4_RESUMED_BATCH_MAX=511
+MAYA_DS4_SPIN_DIAGNOSTICS=1
+```
+
+The saved R4 profile includes the legacy `DS4_CACHE_SUB_RATIO=0`
+entry. The engine does not read this entry.
+
+For the diagnostic-enabled R4 lead build, pass
+`-DMAYA_DS4_SPIN_DIAGNOSTICS=ON` to CMake. With the runtime setting
+above, startup reports spin diagnostics for each GPU and the watchdog
+includes lane, helper, TCP and GPU wait state. Both switches default
+to off. The local 257-row resumed test cut TTFT from 9.134 to 3.933 s
+with the same first token and changes of up to 1.046 nats among its
+top-five log probabilities. The mixed-session retest was skipped.

@@ -1,4 +1,6 @@
 // src/ds4/ds4_gguf.cu - a GGUF's BF16 matrices and MXFP4 experts on the device (see ds4_gguf.cuh).
+#define MAYA_DS4_SPIN_DEVICE_IMPL
+#include "ds4_spin_diagnostics.cuh"
 #include "ds4_gguf.cuh"
 #include "ds4_pdl.cuh"
 #include "maya/kernels/lane_xor.hpp"   // warp sums in registers on RDNA
@@ -1033,7 +1035,9 @@ __global__ void __launch_bounds__(128) mx_combine_kernel(const CombArgs a) {
 __global__ void mx_wait_kernel(const unsigned* p, unsigned v) {
     pdl_wait();
     if (threadIdx.x != 0) return;
+    DS4_SPIN_START(wait, mx_wait);
     while (*(volatile const unsigned*) p != v) {
+        DS4_SPIN_POLL(wait, v, p);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(200);
 #endif
@@ -2451,3 +2455,9 @@ void resident_prefill(const x3::SetArgs& sa, const float* x, const int* rows, ui
 #endif
 
 }  // namespace maya::ds4::gguf
+
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+bool maya::ds4::spin_diagnostics::install_gguf(Record* records, uint64_t ticks) {
+    return install(records, ticks);
+}
+#endif
