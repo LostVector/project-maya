@@ -329,6 +329,9 @@ MAYA_DS4_RESUMED_BATCH_MAX=511
 MAYA_DS4_SPIN_DIAGNOSTICS=1
 ```
 
+The saved R4 profile includes the legacy `DS4_CACHE_SUB_RATIO=0`
+entry. The engine does not read this entry.
+
 For the diagnostic-enabled R4 lead build, pass
 `-DMAYA_DS4_SPIN_DIAGNOSTICS=ON` to CMake. With the runtime setting
 above, startup reports spin diagnostics for each GPU and the watchdog

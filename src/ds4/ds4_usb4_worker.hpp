@@ -242,7 +242,6 @@ public:
     }
 
     bool available() const { return socket_.get() >= 0; }
-    bool missed_deadline() const { return missed_deadline_; }
     int slot(int layer, int expert) const {
         return available() && layer >= 0 && layer < layers && expert >= 0 && expert < experts
             ? manifest_.slots[layer * experts + expert] : -1;
@@ -250,7 +249,6 @@ public:
 
     bool begin(uint32_t seq, const std::vector<Pick>& picks, const std::vector<int>& indices,
                const float* input, int stride) {
-        missed_deadline_ = false;
         if (!available() || pending_ || indices.empty() || indices.size() > max_rows ||
             picks.empty() || picks.size() > indices.size() * picks_per_row || !input || stride < dimension) return false;
         observe("assemble");
@@ -272,26 +270,25 @@ public:
         const auto send_deadline = mode_ == 'P' ? deadline_ :
             std::min(deadline_, Clock::now() + std::chrono::microseconds(250));
         observe("send");
-        if (!socket_.write(frame_.data(), frame_.size(), send_deadline)) return fail("send", Clock::now() >= send_deadline);
+        if (!socket_.write(frame_.data(), frame_.size(), send_deadline)) return fail("send");
         pending_ = true;
         observe("await-reply");
         return true;
     }
 
-    bool finish(std::vector<float>& result, uint64_t* worker_ns = nullptr) {
+    bool finish(std::vector<float>& result) {
         if (!available() || !pending_) return false;
         Reply reply{};
         observe("read-header");
-        if (!socket_.read(&reply, sizeof(reply), deadline_)) return fail("header", Clock::now() >= deadline_);
+        if (!socket_.read(&reply, sizeof(reply), deadline_)) return fail("header");
         if (reply.sequence != sequence_ || reply.rows != rows_) return fail("reply identity");
         result.resize(size_t(rows_) * dimension);
         observe("read-payload");
         if (!socket_.read(result.data(), result.size() * sizeof(float), deadline_))
-            return fail("payload", Clock::now() >= deadline_);
+            return fail("payload");
         if (!std::all_of(result.begin(), result.end(), [](float v) { return std::isfinite(v); }))
             return fail("non-finite reply");
         pending_ = false;
-        if (worker_ns) *worker_ns = reply.worker_ns;
         if (good_replies_ < replies_to_reset && ++good_replies_ == replies_to_reset)
             backoff_ = initial_backoff;
         observe("idle");
@@ -369,8 +366,7 @@ private:
 #endif
     }
 
-    bool fail(const char* stage, bool deadline_missed = false) {
-        missed_deadline_ = deadline_missed;
+    bool fail(const char* stage) {
         std::fprintf(stderr, "ds4: USB4 %s fallback seq=%u rows=%u stage=%s losses=%llu restores=%llu\n",
                      phase(), sequence_, rows_, stage, static_cast<unsigned long long>(++losses_),
                      static_cast<unsigned long long>(restores_));
@@ -396,7 +392,7 @@ private:
     std::chrono::milliseconds backoff_{initial_backoff};
     unsigned good_replies_ = 0;
     uint64_t losses_ = 0, restores_ = 0;
-    bool pending_ = false, missed_deadline_ = false;
+    bool pending_ = false;
     char mode_ = 'K';
     uint32_t sequence_ = 0, rows_ = 0;
     std::chrono::microseconds timeout_{12000};
