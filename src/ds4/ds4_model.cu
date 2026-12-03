@@ -1183,6 +1183,7 @@ struct Model::Impl {
     // runs chunks ahead of its GPU, and its stage ahead of the next: a yield's cut came 5 chunks past the done ones)
     static constexpr int kYieldSlack = 1;
     bool run_yields = false;
+    bool last_feed_batched = false;
     int fed_n = 0;   // the last feed's tokens read (fewer than it was given: a yield)
     static constexpr const char* kHalted = "stopped";
     bool past_halt(int k) {   // a Stop came and chunk k is one no device starts
@@ -24589,9 +24590,11 @@ bool Model::feed_(const int* tokens, int n, int logits_rows, std::string& err, i
     p.pm.last = -1;
     p.halted = false;
     p.fed_n = n;
+    p.last_feed_batched = false;
     if (p.chunk > 0 && n >= p.chunk_min) {   // a long run - or one the flow could take, if it is the faster path here
         const double t0 = now_ms();   // (every row's logits (tests): the chunked path, which keeps them all)
-        const bool ok = logits_rows > kWin || p.pick_path(n) ? p.forward_chunks(tokens, n, logits_rows, err, -1, nullptr, 0, 0, after)
+        p.last_feed_batched = logits_rows > kWin || p.pick_path(n);
+        const bool ok = p.last_feed_batched ? p.forward_chunks(tokens, n, logits_rows, err, -1, nullptr, 0, 0, after)
                                                              : p.feed_windows(tokens, n, logits_rows, err);
         if (ok) p.path_done(now_ms() - t0);
         return ok;
@@ -24611,7 +24614,8 @@ bool Model::feed_mark_(const int* tokens, int n, int logits_rows, int slot, std:
     p.halted = false;
     p.fed_n = n;
     const double t0 = now_ms();
-    if (n >= 2 && p.chunk > 0 && (batch || (n >= p.chunk_min && p.pick_path(n)))) {   // (the last token rides along; its layers
+    p.last_feed_batched = n >= 2 && p.chunk > 0 && (batch || (n >= p.chunk_min && p.pick_path(n)));
+    if (p.last_feed_batched) {   // (the last token rides along; its layers
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot);   // keep the state before it)
         if (ok) p.path_done(now_ms() - t0);
         return ok;
@@ -24645,7 +24649,9 @@ bool Model::feed_marks_(const int* tokens, int n, int logits_rows, int slot,
     p.halted = false;
     p.fed_n = n;
     const double t0 = now_ms();
-    if (n >= 2 && p.chunk > 0 && n >= p.chunk_min && inner.size() + 1 <= (size_t) kSnapN && p.pick_path(n)) {
+    p.last_feed_batched =
+        n >= 2 && p.chunk > 0 && n >= p.chunk_min && inner.size() + 1 <= (size_t) kSnapN && p.pick_path(n);
+    if (p.last_feed_batched) {
         const bool ok = p.forward_chunks(tokens, n, logits_rows, err, slot, nullptr, 0, 0, 0, &inner);
         if (ok) p.path_done(now_ms() - t0);
         return ok;
@@ -24743,6 +24749,7 @@ int Model::reserve_short_mib() const { return p_->reserve_short_mib; }
 void Model::set_progress(std::function<void(int64_t)> f) { p_->progress = std::move(f); }
 void Model::set_cancel(std::function<bool()> f) { p_->cancel = std::move(f); }
 void Model::set_yield(std::function<bool()> f) { p_->yield_to = std::move(f); }
+bool Model::last_feed_batched() const { return p_->last_feed_batched; }
 int Model::fed() const { return p_->fed_n; }
 bool Model::cancelled() const { return p_->halted; }
 bool Model::broken() { return p_->broken(); }

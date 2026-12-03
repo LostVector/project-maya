@@ -240,10 +240,28 @@ prototype.
 
 ### Short resumed Q4 XL suffixes
 
-For the three-R9700 Q4 XL profile, `MAYA_DS4_RESUMED_BATCH_MIN=64` opts
-into batching 64–128 fresh tokens on an idle text turn that reuses a
-prefix. The setting applies when the remaining suffix fits into one
-scheduler piece. Set it in the engine's `env` before startup.
+For an isolated three-R9700 Q4 XL latency trial, set
+`MAYA_DS4_RESUMED_BATCH_MIN=64` and `MAYA_DS4_RESUMED_BATCH_MAX=511` in the
+engine's `env` before startup. This lets an idle text turn batch 64–511
+fresh tokens when it reuses a prefix and the whole suffix fits in one
+scheduler piece. Leave the maximum unset for the 128-token control.
+
+On November 25, measured TTFT with the cap unset and at 511 was 7.33 s
+and 2.42 s at 129 fresh tokens, 19.42 s and 3.92 s at 360, and 25.99 s
+and 4.27 s at 511. Every edit reused 48,650 tokens and the first tokens
+matched. A reverse-order pair reproduced the idle gains. In both pairs
+the concurrent 360-token edit stayed on windows, but took 16.81 → 19.69 s
+and 16.73 → 18.54 s with the wider cap. Concurrent copy decode also
+slowed from 11.91 to 10.75 and from 12.27 to 11.22 tokens/s. Keep the
+wider cap opt-in pending mixed-session validation on the serving build.
+
+The December 2 R4 live trace (`SHORT-TAIL-AFTER-DECODE-TRACE.md` in the
+local Q4 Evo serving rollout) recorded exact continuations of 60–451
+fresh tokens at 21.5–24.5 ms per token with no logged Evo prefill work.
+Exact continuations of 820 and 1,015 tokens did use batched Evo prefill.
+The live log did not record Maya's route per prompt. The new
+`prompt route` line reports rows read through windows, forced batching
+and picker-selected batching, respectively.
 
 ### Evo-x2 decode expert offload
 
