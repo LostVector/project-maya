@@ -84,6 +84,7 @@ if(EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/tests/CMakeLists.txt AND EXISTS ${CMAKE_CU
 endif()
 option(MAYA_BUILD_TESTS "Build the test suite" ${_maya_tests_default})
 option(MAYA_BUILD_DS4_TCP_WORKER "Build the Linux HIP DeepSeek TCP expert worker" OFF)
+option(MAYA_DS4_SPIN_DIAGNOSTICS "Build optional DeepSeek spin diagnostics on Linux HIP" OFF)
 option(MAYA_WERROR "Treat compiler warnings as errors" OFF)
 
 # Apple Silicon: maya-metal (GLM-5.3-Flash through ggml's Metal backend, cmake/metal_backend.cmake) and nothing else
@@ -781,6 +782,10 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(maya-ds4 PRIVATE roc::hipblaslt)
+    endif()
+    if(MAYA_DS4_SPIN_DIAGNOSTICS AND MAYA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      target_compile_definitions(maya-ds4 PRIVATE MAYA_DS4_SPIN_DIAGNOSTICS=1)
+      target_compile_definitions(maya_kernels PRIVATE MAYA_DS4_SPIN_DIAGNOSTICS=1)
     endif()
     if(MAYA_BUILD_DS4_TCP_WORKER)
       if(NOT CMAKE_SYSTEM_NAME STREQUAL "Linux" OR NOT MAYA_ENABLE_HIP)

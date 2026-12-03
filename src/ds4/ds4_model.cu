@@ -35,6 +35,8 @@
 #include "ds4_multi_attn.hpp"
 #include "ds4_os.hpp"
 #include "ds4_part_net.hpp"
+#define MAYA_DS4_SPIN_DEVICE_IMPL
+#include "ds4_spin_diagnostics.cuh"
 #include "ds4_pcie.cuh"
 #include "ds4_pcie.hpp"
 #include "../core/vram_late.hpp"
@@ -1216,6 +1218,117 @@ struct Model::Impl {
     }
     // the main thread's place in a request (Model::where, with each device's: the serve watchdog's report)
     std::atomic<const char*> main_at{"idle"};
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+    struct LaneDiagnostics {
+        std::array<std::atomic<unsigned>, 64> route{}, await{}, published{};
+        std::atomic<unsigned> sequence{0}, helper_sequence{0};
+        std::atomic<int> layer{-1}, rows{0};
+        std::atomic<const char*> stage{"not-started"}, helper_stage{"not-started"};
+        std::atomic<uint64_t> prefill_lane{0}, decode_lane{0}, prefill_tcp{0}, decode_tcp{0};
+        usb4::WorkerDiagnostics tcp;
+    };
+    LaneDiagnostics lane_watch;
+    std::array<spin_diagnostics::Record*, 64> spin_records{};
+    bool spin_diagnostics_on = false;
+
+    bool init_spin_diagnostics(std::string& err) {
+        if (env_f("MAYA_DS4_SPIN_DIAGNOSTICS", 0) == 0) return true;
+        using namespace spin_diagnostics;
+        int previous = 0;
+        cudaGetDevice(&previous);
+        for (const Dev& d : devs) {
+            if (d.id < 0 || static_cast<size_t>(d.id) >= spin_records.size()) {
+                err = "spin diagnostics: device index out of range";
+                return false;
+            }
+            if (cudaSetDevice(d.id) != cudaSuccess) {
+                err = "spin diagnostics: device selection";
+                return false;
+            }
+            int khz = 0;
+            if (hipDeviceGetAttribute(&khz, hipDeviceAttributeWallClockRate, d.id) != hipSuccess || khz <= 0) {
+                err = "spin diagnostics: reading wall clock rate";
+                return false;
+            }
+            Record* host = nullptr;
+            if (!hmap(host, kinds, err)) return false;
+            void* device = nullptr;
+            if (cudaHostGetDevicePointer(&device, host, 0) != cudaSuccess || !device) {
+                err = "spin diagnostics: mapping record";
+                return false;
+            }
+            const uint64_t ticks = uint64_t(khz) * 30000;
+            auto* records = static_cast<Record*>(device);
+            if (!install(records, ticks) || !install_core(records, ticks) ||
+                !install_gguf(records, ticks) || !install_exl3(records, ticks)) {
+                err = "spin diagnostics: installing GPU configuration";
+                return false;
+            }
+            spin_records[d.id] = host;
+            std::fprintf(stderr, "ds4: GPU%d spin diagnostics enabled (record at %llu ticks)\n", d.id,
+                         static_cast<unsigned long long>(ticks));
+        }
+        cudaSetDevice(previous);
+        spin_diagnostics_on = true;
+        return true;
+    }
+
+    void note_lane_await(int gpu, unsigned seq) {
+        if (spin_diagnostics_on) lane_watch.await[gpu].store(seq, std::memory_order_relaxed);
+    }
+
+    std::string spin_snapshot() const {
+        if (!spin_diagnostics_on) return {};
+        const auto read_seq = [](const unsigned* p) { return *reinterpret_cast<const volatile unsigned*>(p); };
+        const auto& info = lane_watch;
+        const unsigned seq = info.sequence.load(), helper = info.helper_sequence.load();
+        char b[512];
+        std::string result;
+        std::snprintf(b, sizeof b,
+            "\nLANE_STATE stage=%s sequence=%u layer=%d rows=%d request_flag=%u host_done=%u "
+            "prefill_lane=%llu decode_lane=%llu prefill_tcp=%llu decode_tcp=%llu",
+            info.stage.load(), seq, info.layer.load(), info.rows.load(),
+            reqs ? read_seq(&reqs[seq % kRing].seq) : 0, lane_done ? read_seq(lane_done) : 0,
+            static_cast<unsigned long long>(info.prefill_lane.load()), static_cast<unsigned long long>(info.decode_lane.load()),
+            static_cast<unsigned long long>(info.prefill_tcp.load()), static_cast<unsigned long long>(info.decode_tcp.load()));
+        result += b;
+        std::snprintf(b, sizeof b, "\nHELPER_STATE stage=%s gpu=%d wanted=%u took=%u replied=%u dead=%d",
+            info.helper_stage.load(), helper_id, helper,
+            helper_flags ? read_seq(helper_flags + helper % kRing) : 0,
+            helper_flags ? read_seq(helper_flags + kRing + helper % kRing) : 0, int(helper_dead.load()));
+        result += b;
+        const auto& tcp = info.tcp;
+        std::snprintf(b, sizeof b,
+            "\nTCP_STATE stage=%s sequence=%u rows=%u connected=%d pending=%d reconnecting=%d "
+            "losses=%llu restores=%llu retry_after_ns=%llu next_backoff_ms=%llu",
+            tcp.stage.load(), tcp.sequence.load(), tcp.rows.load(), int(tcp.connected.load()), int(tcp.pending.load()),
+            int(tcp.reconnecting.load()), static_cast<unsigned long long>(tcp.losses.load()),
+            static_cast<unsigned long long>(tcp.restores.load()), static_cast<unsigned long long>(tcp.retry_after_ns.load()),
+            static_cast<unsigned long long>(tcp.next_backoff_ms.load()));
+        result += b;
+        for (const Dev& d : devs) {
+            const unsigned route = info.route[d.id].load(), waited = info.await[d.id].load();
+            std::snprintf(b, sizeof b,
+                "\nLANE_DEVICE gpu=%d last_route_queued=%u request_flag=%u last_awaited=%u "
+                "response_flag=%u last_host_published=%u",
+                d.id, route, reqs && route ? read_seq(&reqs[route % kRing].seq) : 0, waited,
+                resps && waited ? read_seq(&resps[waited % kRing].seq) : 0, info.published[d.id].load());
+            result += b;
+            const auto* records = spin_records[d.id];
+            for (unsigned k = 0; records && k < spin_diagnostics::kinds; ++k) {
+                const auto& entry = records[k];
+                if (!__atomic_load_n(&entry.ready, __ATOMIC_ACQUIRE)) continue;
+                std::snprintf(b, sizeof b,
+                    "\nGPU_SPIN gpu=%d kernel=%s requested=%u observed=%u block=%u thread=%u flag=0x%llx ticks=%llu resolved=%u",
+                    d.id, spin_diagnostics::kernel_names[k], entry.requested, entry.observed, entry.block, entry.thread,
+                    static_cast<unsigned long long>(entry.address), static_cast<unsigned long long>(entry.elapsed_ticks),
+                    __atomic_load_n(&entry.resolved, __ATOMIC_ACQUIRE));
+                result += b;
+            }
+        }
+        return result;
+    }
+#endif
     std::string where() const {
         std::string s = std::string("main thread: ") + main_at.load(std::memory_order_relaxed);
         for (size_t di = 0; di < chunks.size() && di < devs.size(); ++di) {
@@ -1226,6 +1339,9 @@ struct Model::Impl {
                           c.at_k.load(std::memory_order_relaxed), c.at_il.load(std::memory_order_relaxed));
             s += b;
         }
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+        s += spin_snapshot();
+#endif
         return s;
     }
     std::vector<cudaEvent_t> chunk_done;     // on the last layer's device: chunk k through every layer
@@ -5152,6 +5268,9 @@ struct Model::Impl {
                 out.close();
                 if (!out) { err = "writing phase loan expert identities"; return false; }
             }
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+            if (!init_spin_diagnostics(err)) return false;
+#endif
             if (helper_n > 0 && !rh_lead) helper_th = std::thread([this] { helper_loop(); });
             if (helper_n > 0 && hr_want > 0 && !hr_open(err)) return false;
             const int core = !cores.empty() && !cores[0].empty() ? cores[0][0] : -1;
@@ -15728,6 +15847,12 @@ struct Model::Impl {
         const int e0 = gg::launch_errors(), ex0 = x3::launch_errors();
         bool ok = cudaSetDevice(helper_id) == cudaSuccess;
         if (ok) {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+            if (spin_diagnostics_on) {
+                lane_watch.helper_sequence.store(sq, std::memory_order_relaxed);
+                lane_watch.helper_stage.store("enqueue", std::memory_order_relaxed);
+            }
+#endif
             const size_t D = (size_t) g.dim;
             helper_take(reqs + slot, sq, l.k_exp, g.dim, l.helper_tab, l.n_exp, helper_plan, helper_w, helper_x,
                         helper_flags + slot, helper_flags + 2 * kRing, helper_st);
@@ -15792,6 +15917,9 @@ struct Model::Impl {
             ok = ok && cudaGetLastError() == cudaSuccess;
         }
         cudaSetDevice(cur);
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+        if (spin_diagnostics_on) lane_watch.helper_stage.store(ok ? "queued" : "failed", std::memory_order_relaxed);
+#endif
         if (ok) return;
         st.helper_dead = 1;
         if (!helper_dead.exchange(true))
@@ -16249,6 +16377,9 @@ struct Model::Impl {
         rtrace_open();
 #if defined(__linux__) && defined(MAYA_USE_HIP)
         usb4::Worker usb4_worker;
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+        if (spin_diagnostics_on) usb4_worker.set_diagnostics(&lane_watch.tcp);
+#endif
         const char* usb4_map = std::getenv("MAYA_DS4_USB4_MAP");
         const bool usb4_ready = usb4_worker.open(std::getenv("MAYA_DS4_USB4_PEER"),
             std::getenv("MAYA_DS4_USB4_PORT"), usb4_map);
@@ -16288,6 +16419,12 @@ struct Model::Impl {
         std::vector<Ent> ents, hents;
         std::vector<std::pair<int, int>> hpicks;   // (expert, t * kPicks + i), the helper's
         while (!quit.load(std::memory_order_relaxed)) {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+            if (spin_diagnostics_on) {
+                lane_watch.sequence.store(next, std::memory_order_relaxed);
+                lane_watch.stage.store("await-gpu-route", std::memory_order_relaxed);
+            }
+#endif
             if (deep) gate_seen = gate.epoch();   // (before the look at the ring: a poke after it ends the sleep at once)
             Req& r = reqs[next % kRing];
             if (*(volatile unsigned*) &r.seq != next) {
@@ -16316,6 +16453,15 @@ struct Model::Impl {
             const int li = lane_route & ~kDecodeLaneRequest;
             Resp& rp = resps[next % kRing];
             const int T = std::max(1, std::min(kWin, r.T));
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+            if (spin_diagnostics_on) {
+                lane_watch.layer.store(li, std::memory_order_relaxed);
+                lane_watch.rows.store(T, std::memory_order_relaxed);
+                lane_watch.stage.store("select-picks", std::memory_order_relaxed);
+                auto& count = lane_route & kDecodeLaneRequest ? lane_watch.decode_lane : lane_watch.prefill_lane;
+                count.fetch_add(1, std::memory_order_relaxed);
+            }
+#endif
             for (int t = 0; t < T; ++t) rp.cpu[t] = 0, rp.pmask[t] = 0;
             if (li >= 0 && li < (int) L.size()) {
                 Layer& l = L[(size_t) li];
@@ -16432,6 +16578,9 @@ struct Model::Impl {
                 }
                 std::sort(picks.begin(), picks.end());
                 auto compute_local = [&](const std::vector<std::pair<int, int>>& planned) {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+                    if (spin_diagnostics_on) lane_watch.stage.store("local-experts", std::memory_order_relaxed);
+#endif
                     ents.clear();
                     nslots = 0;
                     for (size_t a = 0; a < planned.size();) {
@@ -16510,7 +16659,12 @@ struct Model::Impl {
                     }
                 };
 #if defined(__linux__) && defined(MAYA_USE_HIP)
-                if (lane_route & kDecodeLaneRequest) usb4_worker.refresh();
+                if (lane_route & kDecodeLaneRequest) {
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+                    if (spin_diagnostics_on) lane_watch.stage.store("tcp-refresh", std::memory_order_relaxed);
+#endif
+                    usb4_worker.refresh();
+                }
                 if (usb4_worker.available() && (lane_route & kDecodeLaneRequest) &&
                     !l.mtp && l.nm > 1 && !lane_par && l.lay.fmt == gg::kFmtMXFP4 &&
                     g.dim == usb4::Worker::dimension && g.ff == usb4::Worker::feed_forward &&
@@ -16546,6 +16700,13 @@ struct Model::Impl {
                     }
                     // A single remote expert is worthwhile only when CPU work remains to overlap.
                     if (distinct >= 2 || (T == 1 && distinct == 1 && !local.empty())) {
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+                        if (spin_diagnostics_on) {
+                            auto& count = lane_route & kDecodeLaneRequest ? lane_watch.decode_tcp : lane_watch.prefill_tcp;
+                            count.fetch_add(1, std::memory_order_relaxed);
+                            lane_watch.stage.store("tcp-decode", std::memory_order_relaxed);
+                        }
+#endif
                         const auto status = usb4::complete_decode(usb4_worker, next, remote, rows,
                             &r.x[0][0], kMaxDim, picks, local, compute_local,
                             [&](const std::vector<float>& answer) {
@@ -16574,6 +16735,9 @@ struct Model::Impl {
                     compute_local(picks);
                 if (lc >= 0) lane_answer(ln_cls[(size_t) lc], lt);
                 if (hon) {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+                    if (spin_diagnostics_on) lane_watch.stage.store("await-helper", std::memory_order_relaxed);
+#endif
                     std::sort(hpicks.begin(), hpicks.end());
                     helper_answer(l, r, rp, next, T, hpicks, hents);
                 }
@@ -16581,10 +16745,20 @@ struct Model::Impl {
             std::atomic_thread_fence(std::memory_order_release);
             *(volatile unsigned*) &rp.seq = next;
             *(volatile unsigned*) lane_done = next;
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+            if (spin_diagnostics_on && li >= 0 && li < static_cast<int>(L.size())) {
+                const int gpu = devs[L[li].dev].id;
+                lane_watch.published[gpu].store(next, std::memory_order_relaxed);
+                lane_watch.stage.store("published", std::memory_order_relaxed);
+            }
+#endif
             ++next;
             last = std::chrono::steady_clock::now();
         }
 #if defined(__linux__) && defined(MAYA_USE_HIP)
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+        if (spin_diagnostics_on) std::fprintf(stderr, "ds4: spin diagnostics final%s\n", spin_snapshot().c_str());
+#endif
         if (usb4_map)
             std::fprintf(stderr, "ds4: USB4 experts sent=%llu answered=%llu fallback=%llu picks=%llu\n",
                 (unsigned long long) usb4_sent, (unsigned long long) usb4_answered,
@@ -23654,6 +23828,9 @@ struct Model::Impl {
                               na[0], na[1], lead && self_answer ? resps + slot : nullptr, d.cpu_any,
                               lane_done, mi == 0 && sq == 0 && host_free(l) ? dev_count(d, l.il) : nullptr);
             }
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+            if (spin_diagnostics_on && lead) lane_watch.route[d.id].store(sq, std::memory_order_relaxed);
+#endif
             if (rh_lead && lead && !rh_req_out(slot, T, s, err)) return false;
             {
                 x3::MvJob js[2] = {job(l.s1, d.x, d.sg, T, D, FF), job(l.s3, d.x, d.su, T, D, FF)};
@@ -23707,7 +23884,12 @@ struct Model::Impl {
                     gg::moe_gate_up(m2, d.x, d.xg, s);
                 }
                 const bool rhd = rh_lead && lead && rh_direct_on(l);
-                if ((lead || lane_m) && !zc_nowait && !rhd) wait_seq(&resps[slot].seq, sq, s);
+                if ((lead || lane_m) && !zc_nowait && !rhd) {
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+                    note_lane_await(d.id, sq);
+#endif
+                    wait_seq(&resps[slot].seq, sq, s);
+                }
                 if (rh_lead && lead) {   // (MAYA_MIXED_HELPER's lead: the answer in by DMA, read from this GPU)
                     if (!(rhd ? rh_help_in(slot, sq, T, s, err) : rh_resp_in(slot, T, s, err))) return false;
                     ma.cpu_part = rh_dresp->part[0];
@@ -23751,6 +23933,9 @@ struct Model::Impl {
                 }
                 wa.wait_ptr = lead || lane_m ? &resps[slot].seq : nullptr;
                 wa.wait_val = sq;
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS) && defined(__linux__)
+                if (wa.wait_ptr) note_lane_await(d.id, sq);
+#endif
                 if (rh_lead && lead) {   // (MAYA_MIXED_HELPER's lead: the answer waited for, in by DMA, read here)
                     const bool rhd = rh_direct_on(l);
                     if (rhd && rh_late_on()) {   // (DS4_RHELPER_LATE: its sums read in place, waited for after this GPU's own)

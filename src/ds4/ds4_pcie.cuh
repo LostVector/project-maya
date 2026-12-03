@@ -4,6 +4,7 @@
 // blocked in the driver until the device moves on, and with it every other thread's call).  Included by ds4_model.cu
 // alone (its one translation unit), and the tests.
 #pragma once
+#include "ds4_spin_diagnostics.cuh"
 
 #include <cstddef>
 #include <cstdint>
@@ -74,13 +75,21 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
     volatile unsigned* df = dflag;
     if (tid == 0) {
         if (blockIdx.x == 0) {
-            while (vp->seq != seq) pull_nap();
+            DS4_SPIN_START(wait, pcie_fetch);
+            while (vp->seq != seq) {
+                DS4_SPIN_POLL(wait, seq, &vp->seq);
+                pull_nap();
+            }
             __threadfence_system();
             ((volatile Pull*) p)->t_beg = pull_clock();
             df[0] = seq;
             __threadfence();
         } else {
-            while (df[0] != seq) pull_nap();
+            DS4_SPIN_START(wait, pcie_fetch);
+            while (df[0] != seq) {
+                DS4_SPIN_POLL(wait, seq, df);
+                pull_nap();
+            }
             __threadfence();
         }
     }
@@ -98,12 +107,20 @@ __global__ void __launch_bounds__(256) stream_fetch_kernel(Pull* p, unsigned seq
             const int f = 1 + 3 * i + r;
             if (tid == 0) {
                 if (blockIdx.x == 0) {
-                    while (vp->ready[i][r] != seq) pull_nap();
+                    DS4_SPIN_START(wait, pcie_fetch);
+                    while (vp->ready[i][r] != seq) {
+                        DS4_SPIN_POLL(wait, seq, &vp->ready[i][r]);
+                        pull_nap();
+                    }
                     __threadfence_system();
                     df[f] = vp->bad[i] != 0u ? ~seq : seq;   // (a failed read: ~seq - no other request's seq soon)
                     __threadfence();
                 } else {
-                    while (df[f] != seq && df[f] != ~seq) pull_nap();
+                    DS4_SPIN_START(wait, pcie_fetch);
+                    while (df[f] != seq && df[f] != ~seq) {
+                        DS4_SPIN_POLL(wait, seq, df + f);
+                        pull_nap();
+                    }
                     __threadfence();
                 }
                 if (df[f] != seq) s_bad[i] = 1u;

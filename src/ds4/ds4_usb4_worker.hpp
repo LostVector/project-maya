@@ -162,6 +162,15 @@ inline bool accept_placement(const Socket& stream, std::string_view expected, ch
            stream.write(&mode, 1, deadline);
 }
 
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+struct WorkerDiagnostics {
+    std::atomic<const char*> stage{"disabled"};
+    std::atomic<uint32_t> sequence{0}, rows{0};
+    std::atomic<bool> connected{false}, pending{false}, reconnecting{false};
+    std::atomic<uint64_t> losses{0}, restores{0}, retry_after_ns{0}, next_backoff_ms{0};
+};
+#endif
+
 class Worker {
 public:
     using Pick = usb4::Pick;
@@ -170,6 +179,9 @@ public:
     static constexpr float swiglu_limit = usb4::swiglu_limit;
 
     Worker() = default;
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+    void set_diagnostics(WorkerDiagnostics* diagnostics) { diagnostics_ = diagnostics; }
+#endif
     // Used by the transport test with an already connected socket.
     explicit Worker(int fd, char mode = 'K') : socket_(fd), mode_(mode) {}
 
@@ -341,6 +353,20 @@ private:
     }
 
     void observe([[maybe_unused]] const char* stage) {
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+        if (!diagnostics_) return;
+        diagnostics_->sequence.store(sequence_, std::memory_order_relaxed);
+        diagnostics_->rows.store(rows_, std::memory_order_relaxed);
+        diagnostics_->connected.store(available(), std::memory_order_relaxed);
+        diagnostics_->pending.store(pending_, std::memory_order_relaxed);
+        diagnostics_->reconnecting.store(reconnect_.valid(), std::memory_order_relaxed);
+        diagnostics_->losses.store(losses_, std::memory_order_relaxed);
+        diagnostics_->restores.store(restores_, std::memory_order_relaxed);
+        diagnostics_->retry_after_ns.store(std::chrono::duration_cast<std::chrono::nanoseconds>(
+            retry_after_.time_since_epoch()).count(), std::memory_order_relaxed);
+        diagnostics_->next_backoff_ms.store(backoff_.count(), std::memory_order_relaxed);
+        diagnostics_->stage.store(stage, std::memory_order_release);
+#endif
     }
 
     bool fail(const char* stage, bool deadline_missed = false) {
@@ -357,6 +383,9 @@ private:
 
     static constexpr std::chrono::milliseconds initial_backoff{250};
     static constexpr unsigned replies_to_reset = 32;
+#if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+    WorkerDiagnostics* diagnostics_ = nullptr;
+#endif
     Socket socket_;
     Manifest manifest_;
     sockaddr_in6 target_{};

@@ -17,6 +17,8 @@
 // NVIDIA GPUs before sm_80 (V100, T4, RTX 20) decode with v1.1.8's kernels instead (exl3_legacy.cu, use_legacy
 // below): this file's CUDA-core fallback was slower there (a V100 with EXL3-3.05bpw: decode 4.9 -> 4.4 tok/s).  The
 // prompt path below is this file's on every GPU.
+#define MAYA_DS4_SPIN_DEVICE_IMPL
+#include "../../ds4/ds4_spin_diagnostics.cuh"
 #include "maya/kernels/exl3.hpp"
 
 #include <cuda_fp16.h>
@@ -1457,7 +1459,9 @@ __global__ void EXL3_BOUNDS(2) win_down_mix_kernel(const KWin a, const KMix mx) 
 
 __global__ void win_wait_kernel(const unsigned* p, unsigned v) {
     if (threadIdx.x != 0) return;
+    DS4_SPIN_START(wait, exl3_wait);
     while (*(volatile const unsigned*) p != v) {
+        DS4_SPIN_POLL(wait, v, p);
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 700
         __nanosleep(200);
 #endif
@@ -3817,3 +3821,9 @@ void reconstruct_inner(const Mat& m, uint16_t* dst, cudaStream_t s) {
 }
 
 }  // namespace maya::kernels::exl3
+
+#if defined(MAYA_USE_HIP) && defined(MAYA_DS4_SPIN_DIAGNOSTICS)
+bool maya::ds4::spin_diagnostics::install_exl3(Record* records, uint64_t ticks) {
+    return install(records, ticks);
+}
+#endif
