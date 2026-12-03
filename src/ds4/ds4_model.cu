@@ -24051,7 +24051,7 @@ struct Model::Impl {
         const int D = g.dim;
         for (int t = 0; t < T; ++t)
             std::memcpy(h_emb + (size_t) t * D, embed_pinned + (size_t) tk[t] * D, (size_t) D * 2);
-        plan_window(0, T, wp);
+        plan_window(0, T, wp, /*decode=*/true);
         if (helper_n > 0 && wp.async) helper_window(T, wp);
         prof_window = false;
         n_logits = T;
