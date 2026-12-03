@@ -5807,6 +5807,11 @@ struct Model::Impl {
                     }
                     c.ring_n = std::max(Chunk::kParts, (int) ((mb << 20) / stride) / Chunk::kParts * Chunk::kParts);
                 }
+#if defined(MAYA_USE_HIP) && defined(__linux__)
+                if (evo_prefill::Accelerator::enabled())
+                    std::fprintf(stderr, "PREFILL_RING rank=%d parts=%d slots=%d expert_bytes=%zu\n",
+                                 d.id, Chunk::kParts, c.ring_n, stride);
+#endif
                 if (!dalloc(d, c.ring, (size_t) c.ring_n * stride, err)) return false;
             }
             const size_t down_b = flow_down_bytes((int) di);   // (the flow's down scratch, where it takes one)
@@ -19431,12 +19436,21 @@ struct Model::Impl {
         int64_t arrival_us=0, both_ready_us=0, admission_us=0, metadata_us=0, publish_us=0;
         int64_t resized_us=0, gathered_us=0, submitted_us=0, joined_us=0;
         const uint64_t evo_key = (uint64_t(wp.win) << 8) | unsigned(L0.il);
-        if (evo_prefill::Accelerator::enabled() && L0.nm == 2 && !rhp && !xsum &&
+        static const bool evo_short_prefill = [] {
+            const char* cap = std::getenv("MAYA_DS4_EVO_PP_SHORT_MAX_ROWS");
+            return cap && std::strcmp(cap, "1024") == 0;
+        }();
+        static const bool balance_evo_prefill = [] {
+            const char* option = std::getenv("MAYA_DS4_EVO_PP_BALANCE");
+            return option && std::strcmp(option, "1") == 0;
+        }();
+        const bool evo_rows_eligible = evo_short_prefill ? T > 1 && T <= 1024 : T >= 2048;
+        if (evo_rows_eligible && evo_prefill::Accelerator::enabled() && L0.nm == 2 && !rhp && !xsum &&
             L0.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(L0.lay, 0) == gg::kTypeMXFP4 &&
             gg::expert_type(L0.lay, 1) == gg::kTypeMXFP4 && gg::expert_type(L0.lay, 2) == gg::kTypeMXFP4 &&
             g.dim == evo_prefill::dimension &&
             g.ff == usb4::Worker::feed_forward && g.lim == usb4::Worker::swiglu_limit &&
-            l.k_exp == usb4::Worker::picks_per_row && T >= 2048 && S.skips(wp.k)) {
+            l.k_exp == usb4::Worker::picks_per_row && S.skips(wp.k)) {
             int first = L0.pv_n;
             int batches = 0;
             for (size_t q = S.kp; q < S.b.size() && S.b[q].il == L0.il && S.b[q].k == wp.k; ++q) {
@@ -19448,7 +19462,7 @@ struct Model::Impl {
             evo = evo_prefill_accelerator.arrive(evo_key, mi, safe ? first : -1);
             if (evo_cost_log && mi == 0) both_ready_us=trace_us();
             if (!evo) {
-                err = "Evo prefill ranks did not reach routing rendezvous";
+                err = "prefill ranks did not reach split routing rendezvous";
                 return false;
             }
             if (mi == 0) {
@@ -19466,16 +19480,28 @@ struct Model::Impl {
                         if (slot >= 0 && mx_packed_expert(L0, expert, 0) && mx_packed_expert(L0, expert, 1))
                             eligible.push_back({v, slot, count});
                     }
-                    evo->work.admission = evo_prefill::admit(
-                        eligible, first_cancellable, local_uploads, unit(l), {});
+                    const evo_prefill::Policy policy;
+                    evo->work.admission = evo_prefill::admit(eligible, first_cancellable, local_uploads, unit(l), policy);
                     if (!evo->work.admission.accepted.empty()) {
                         if (evo_cost_log) admission_us=trace_us();
                         std::vector<int> routes(size_t(T) * kPicks);
                         std::vector<float> coeffs(routes.size());
                         CK(cudaMemcpy(routes.data(), c.ridx, routes.size()*sizeof(int), cudaMemcpyDeviceToHost));
                         CK(cudaMemcpy(coeffs.data(), c.rw, coeffs.size()*sizeof(float), cudaMemcpyDeviceToHost));
-                        if (!evo_prefill::pack(evo->work, b, l.vs_pin, L0.n_exp, routes, coeffs, T, kPicks, l.k_exp)) {
-                            std::fprintf(stderr, "ds4: USB4 prefill route bounds disagreed, keeping experts local\n");
+                        const bool cap = evo_short_prefill && balance_evo_prefill;
+                        const size_t proposed = evo->work.admission.accepted.size();
+                        evo_prefill::FinishTime finish;
+                        const bool packed = cap
+                            ? evo_prefill::pack_balanced(evo->work, b, l.vs_pin, L0.n_exp, routes, coeffs,
+                                T, kPicks, l.k_exp, local_uploads, unit(l), policy, finish)
+                            : evo_prefill::pack(evo->work, b, l.vs_pin, L0.n_exp, routes, coeffs, T, kPicks, l.k_exp);
+                        if (cap && evo_cost_log)
+                            std::fprintf(stderr, "EVO_PP_BALANCE layer=%d pos=%lld tail=%d proposed=%zu accepted=%zu "
+                                "frames=%zu evo_us=%d gpu_us=%d\n", L0.il, (long long)p0, T, proposed,
+                                packed ? evo->work.admission.accepted.size() : 0,
+                                packed ? evo->work.frames.size() : 0, finish.evo_us, finish.gpu_us);
+                        if (!packed) {
+                            std::fprintf(stderr, "ds4: split prefill route bounds disagreed, keeping experts local\n");
                             evo->work = {};
                         }
                     }

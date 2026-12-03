@@ -4,7 +4,7 @@
 #include "ds4_gguf.cuh"
 #include "ds4_kernels.cuh"
 
-#include <openssl/evp.h>
+#include "ds4_usb4_weights.hpp"
 
 #include <memory>
 #include <stdexcept>
@@ -55,42 +55,18 @@ class Experts {
         partial_{entries * wire::dimension}, output_{activations};
 
 public:
-    void load(const char* path, const wire::Manifest& map) {
-        std::ifstream weights(path, std::ios::binary | std::ios::ate);
-        const auto length = weights.tellg();
-        if (length <= 0 || size_t(length) != map.count * wire::expert_bytes)
-            throw std::runtime_error("resident weights have the wrong length for the manifest");
-        weights.seekg(0);
-        auto digest = std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)>(EVP_MD_CTX_new(), EVP_MD_CTX_free);
-        if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
-            throw std::runtime_error("could not initialize the weight digest");
-        std::vector<uint8_t> expert(wire::expert_bytes);
-        for (size_t slot = 0; slot < map.count; ++slot) {
+    void load(const std::vector<wire::WeightSegment>& segments, const wire::Manifest& map) {
+        wire::load_weight_segments(segments, map, [&](size_t slot, const std::vector<uint8_t>& expert) {
             if (slot % experts_per_slab == 0) {
                 const size_t count = std::min(experts_per_slab, map.count - slot);
                 slabs_.push_back(std::make_unique<Device<uint8_t>>(count * wire::expert_bytes));
             }
-            if (!weights.read(reinterpret_cast<char*>(expert.data()), expert.size()))
-                throw std::runtime_error("truncated resident weights");
-            if (EVP_DigestUpdate(digest.get(), expert.data(), expert.size()) != 1)
-                throw std::runtime_error("could not update the weight digest");
             auto* destination = slabs_.back()->data + slot % experts_per_slab * wire::expert_bytes;
             resident_.push_back(destination);
             check(cudaMemcpyAsync(destination, expert.data(), expert.size(), cudaMemcpyHostToDevice, stream_.handle));
             check(cudaStreamSynchronize(stream_.handle));
-        }
-        std::array<unsigned char, 32> hash{};
-        unsigned int size = 0;
-        if (EVP_DigestFinal_ex(digest.get(), hash.data(), &size) != 1 || size != hash.size())
-            throw std::runtime_error("could not finish the weight digest");
-        std::string actual;
-        constexpr char hex[] = "0123456789abcdef";
-        for (auto byte : hash) {
-            actual += hex[byte >> 4];
-            actual += hex[byte & 15];
-        }
-        if (actual != map.digest) throw std::runtime_error("weights do not match the manifest digest");
-        std::fprintf(stderr, "Loaded %zu experts (%zu bytes)\n", resident_.size(), size_t(length));
+        });
+        std::fprintf(stderr, "Loaded %zu experts (%zu bytes)\n", resident_.size(), map.count * wire::expert_bytes);
     }
 
     bool compute(uint32_t rows, std::vector<wire::Pick>& picks,
@@ -179,7 +155,8 @@ public:
     }
 };
 
-void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map, bool prefill) {
+void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map,
+                bool prefill, std::mutex* shared_compute = nullptr) {
     if (!wire::accept_placement(socket, map.digest, prefill ? 'P' : 'K')) return;
 
     std::vector<wire::Pick> picks;
@@ -197,7 +174,11 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
         if (!socket.read(picks.data(), picks.size() * sizeof(wire::Pick), deadline) ||
             !socket.read(input.data(), input.size() * sizeof(float), deadline)) return;
         const auto start = wire::Clock::now();
+        // Both listeners use session-local buffers and share the device buffers and weights.
+        std::unique_lock<std::mutex> compute_lock;
+        if (shared_compute) compute_lock = std::unique_lock(*shared_compute);
         if (!experts.compute(request.rows, picks, input, output, prefill)) return;
+        if (compute_lock.owns_lock()) compute_lock.unlock();
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(wire::Clock::now() - start).count();
         const wire::Reply reply{request.sequence, request.rows, uint64_t(elapsed)};
         if (!socket.write(&reply, sizeof(reply), deadline) ||
@@ -259,15 +240,19 @@ wire::Socket make_listener(sockaddr_in6 target) {
     return listener;
 }
 
-void serve(const char* bind, const char* port, const char* weights, const char* manifest, bool prefill) {
+void serve(const char* bind, const char* port, const char* weights, const char* manifest, bool prefill, bool segmented, const char* prefill_port) {
     sockaddr_in6 target{};
     if (!wire::address(target, bind, port))
         throw std::runtime_error("expected a link-local IPv6 address on thunderbolt0 and a valid port");
+    sockaddr_in6 prefill_target{};
+    if (prefill_port && (!wire::address(prefill_target, bind, prefill_port) ||
+                         prefill_target.sin6_port == target.sin6_port))
+        throw std::runtime_error("expected a separate valid prefill port");
     wire::Manifest map;
     if (!map.read(manifest)) throw std::runtime_error("invalid expert manifest");
 
-    if (prefill) {
-        int device;
+    int device = -1;
+    if (prefill || prefill_port) {
         hipDeviceProp_t properties{};
         check(hipGetDevice(&device));
         check(hipGetDeviceProperties(&properties, device));
@@ -275,28 +260,67 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
             throw std::runtime_error("prefill mode requires a gfx1151 worker");
     }
     Experts experts;
-    experts.load(weights, map);
+    const auto segments = segmented ? wire::read_weight_segments(weights) :
+        std::vector<wire::WeightSegment>{{weights, {}}};
+    experts.load(segments, map);
     std::vector<wire::Pick> warm{{0, 0, 0, 1.0f}};
     std::vector<float> zero(wire::dimension), output(zero.size());
     if (!experts.compute(1, warm, zero, output, prefill)) throw std::runtime_error("decode kernel warmup failed");
 
+    if (prefill_port && !experts.compute(1, warm, zero, output, true))
+        throw std::runtime_error("prefill kernel warmup failed");
+
+    const in6_addr allowed_local = target.sin6_addr;
     auto listener = make_listener(target);
+    wire::Socket prefill_listener;
+    if (prefill_port) prefill_listener = make_listener(prefill_target);
+
+    wire::Sessions prefill_sessions;
+    std::mutex shared_compute;
+    std::promise<hipError_t> prefill_device;
+    std::jthread prefill_consumer;
+    std::jthread prefill_acceptor;
+    if (prefill_port) {
+        prefill_acceptor = std::jthread([&](std::stop_token stop) {
+            accept_peers(stop, prefill_listener, allowed_local, prefill_sessions);
+        });
+        prefill_consumer = std::jthread([&] {
+            const auto result = hipSetDevice(device);
+            prefill_device.set_value(result);
+            if (result != hipSuccess) return;
+            while (auto peer = prefill_sessions.next())
+                serve_peer(*peer, experts, map, true, &shared_compute);
+        });
+        check(prefill_device.get_future().get());
+        std::fprintf(stderr, "Prefill ready on [%s%%thunderbolt0]:%s\n", bind, prefill_port);
+    }
     wire::Sessions sessions;
-    std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, target.sin6_addr, sessions); });
+    std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, allowed_local, sessions); });
     std::fprintf(stderr, "Ready on [%s%%thunderbolt0]:%s\n", bind, port);
-    while (auto peer = sessions.next()) serve_peer(*peer, experts, map, prefill);
+    while (auto peer = sessions.next())
+        serve_peer(*peer, experts, map, prefill, prefill_port ? &shared_compute : nullptr);
     throw std::runtime_error("TCP accept loop stopped");
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-    const bool prefill = argc == 6 && std::strcmp(argv[5], "--prefill") == 0;
-    if (argc != 5 && !prefill) {
-        std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights> <expert-map> [--prefill]\n", argv[0]);
+    bool prefill = false, segmented = false;
+    const char* prefill_port = nullptr;
+    bool valid = argc >= 5 && argc <= 8;
+    for (int i = 5; i < argc && valid; ++i) {
+        if (std::strcmp(argv[i], "--prefill") == 0 && !prefill) prefill = true;
+        else if (std::strcmp(argv[i], "--segments") == 0 && !segmented) segmented = true;
+        else if (std::strcmp(argv[i], "--prefill-port") == 0 && !prefill_port && i + 1 < argc)
+            prefill_port = argv[++i];
+        else valid = false;
+    }
+    if (!valid || (prefill && prefill_port)) {
+        std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights-or-list> <expert-map> "
+                             "[--prefill | --prefill-port port] [--segments]\n", argv[0]);
         return 2;
     }
     try {
-        serve(argv[1], argv[2], argv[3], argv[4], prefill);
+        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "maya-ds4-tcp-worker: %s\n", error.what());
