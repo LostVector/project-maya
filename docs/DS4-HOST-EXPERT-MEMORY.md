@@ -2,6 +2,12 @@
 
 On Linux, Maya can copy routed expert weights into a warm host arena and register them with HIP for GPU access. GPU DMA does not refresh the CPU page-table accessed bits that Linux reclaim uses. In the R9700 setup, the pin-first arena path uses `MAYA_DS4_ARENA_MLOCK=1` to keep the warm arena resident. Check the native engine's `VmLck` and `VmSwap` and record the actual arena bytes.
 
+## Incremental startup loading
+
+Set `MAYA_DS4_COPY_INCREMENTAL=1` for the Linux HIP packed MXFP4 warm cache. The loader registers spans before filling them. Each span covers at most 256 MiB. It advises DONTNEED only for whole source pages after their expert data is copied, and warms the remaining file-backed experts in bounded batches. The loader checks for at least 12 GiB of available host RAM after the next span, or the configured RAM margin if it is higher. The supported path uses one NUMA part, batched prefill, the static packed host cache and ordinary page-aligned registrations. HugeTLB, copy swapping, late pinning and zero-copy pulls select other loader paths.
+
+For copied experts, use `MAYA_DS4_ARENA_MLOCK=1` with `MAYA_DS4_COPY_INCREMENTAL=1` and a memlock limit that covers the copied spans and registered buffers. The tested local recipe requires `vm.compact_unevictable_allowed=0` to keep background compaction from moving these locked pages. Check the loaded values with the doctor before starting a large model.
+
 ## KFD queue holds during compaction
 
 KFD USERPTR registrations use MMU interval callbacks. If Linux invalidates a page in one of those ranges, KFD can stop the process's GPU queues while the driver refreshes its mappings. One host page can therefore pause both primary GPUs and the helper. Look for KFD SMI USERPTR eviction and restore on the engine's clock, then use the HSA invalidation callback to identify the intersecting address. Global `pgmigrate_success`, `compact_*` and kcompactd activity supply context. The exact callback range and its registered mapping establish attribution. [Linux KFD USERPTR implementation](https://github.com/torvalds/linux/blob/master/drivers/gpu/drm/amd/amdgpu/amdgpu_amdkfd_gpuvm.c)

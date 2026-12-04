@@ -68,6 +68,9 @@
 #ifndef _WIN32
 #include <fcntl.h>
 #include <sys/mman.h>
+#ifdef __linux__
+#include <sys/resource.h>
+#endif
 #include <sys/stat.h>
 #include <unistd.h>
 #endif
@@ -79,6 +82,7 @@
 #include <deque>
 #include <atomic>
 #include <chrono>
+#include <cerrno>
 #include <cctype>
 #include <climits>
 #include <cmath>
@@ -1830,6 +1834,24 @@ struct Model::Impl {
         const uint64_t a = ram_avail();
         return a == ~uint64_t{0} ? a : a > helper_pending ? a - helper_pending : 0;
     }
+    static constexpr uint64_t kBoundedLoadFloor = uint64_t(12) << 30;
+    static constexpr size_t kBoundedLoadBytes = size_t(256) << 20;
+
+    // Retry only targeted file-cache hints. Never drop unrelated system caches.
+    bool bounded_load_room(size_t additional, const std::function<void()>& release, uint64_t& low, size_t& waits) const {
+        const uint64_t floor = std::max(kBoundedLoadFloor, ram_margin());
+        for (int attempt = 0; attempt < 21; ++attempt) {
+            const uint64_t available = ram_room();
+            if (available != ~uint64_t{0}) low = std::min(low, available);
+            if (available != ~uint64_t{0} && available >= floor && additional <= available - floor) return true;
+            if (attempt == 20) break;
+            if (attempt == 0) ++waits;
+            if (release && attempt % 5 == 0) release();
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        return false;
+    }
+
     // the last request the service thread answered (host-mapped): how far behind it is, for the device's own answers
     // (DS4_SELF_ANSWER=0: the device always waits for the service thread's, as before)
     unsigned* lane_done = nullptr;
@@ -1953,6 +1975,7 @@ struct Model::Impl {
     };
     std::vector<uint8_t*> ram_slots, ram_chunks;
     std::vector<size_t> ram_chunk_bytes;
+    std::vector<uint8_t*> incremental_copy_pins;
     bool ram_pinned = false;   // the slots are pinned memory (the prompt path DMAs them from where they lie)
     bool ln_zc = false;        // the stream lane pulls the CPU lane's copied experts in place (zc_pin)
     // the one-GPU decode path (one_gpu_path, at load): the copies pulled in place (DS4_STREAM_ZC), a verify window's
@@ -2601,6 +2624,10 @@ struct Model::Impl {
         if (store)   // (the RAM store goes after this body: a run's copies still queued out of its slots end first)
             for (auto& c : chunks)
                 if (c) c->io.reset();
+        if (!incremental_copy_pins.empty()) {
+            (void) cudaSetDevice(devs.front().id);
+            for (uint8_t* p : incremental_copy_pins) (void) cudaHostUnregister(p);
+        }
         for (size_t i = 0; i < ram_chunks.size(); ++i) {
             if (i < zc_chunk.size() && zc_chunk[i]) cudaHostUnregister(ram_chunks[i]);
             os::anon_free(ram_chunks[i], ram_chunk_bytes[i]);
@@ -8858,6 +8885,43 @@ struct Model::Impl {
         size_t nw = 0;
         for (double b = 0; nw < warm.size() && b + (double) L[(size_t) warm[nw].layer].blob <= (double) warm_bytes; ++nw)
             b += (double) L[(size_t) warm[nw].layer].blob;
+        if (!incremental_copy_pins.empty()) {
+            // Warm the remaining file cache with bounded scratch after the warm arena is pinned.
+            // This optional pass may stop early when host headroom tightens.
+            constexpr size_t scratch_bytes = 1024 * 1024;
+            constexpr size_t jobs_per_batch = 8;
+            std::fprintf(stderr, "ds4: bounded file read-ahead starting for %zu experts\n", nw);
+            Pool readers(4, {}, 50);
+            uint64_t low = ~uint64_t{0};
+            size_t waits = 0, warmed = 0;
+            std::atomic<bool> read_ok{true};
+            while (warmed < nw && bounded_load_room(4 * scratch_bytes, {}, low, waits)) {
+                const size_t batch = std::min(jobs_per_batch, nw - warmed);
+                const std::function<void(int)> read = [&](int index) {
+                    thread_local std::vector<uint8_t> scratch(scratch_bytes);
+                    const auto& w = warm[warmed + (size_t) index];
+                    const Layer& l = L[(size_t) w.layer];
+                    for (int r = 0; r < 3; ++r) {
+                        const uint64_t base = l.mx_off[r] + (uint64_t) w.e * l.mx_stride[r];
+                        const size_t length = mx_part_bytes(l, r);
+                        for (size_t at = 0; at < length; at += scratch_bytes) {
+                            if (!pk.read_at(l.mx_file[r], base + at, std::min(scratch_bytes, length - at), scratch.data())) {
+                                read_ok.store(false);
+                                return;
+                            }
+                        }
+                    }
+                };
+                readers.start((int) batch, read);
+                readers.wait();
+                if (!read_ok.load()) break;
+                warmed += batch;
+            }
+            std::fprintf(stderr, "DS4_COPY_INCREMENTAL_READAHEAD experts=%zu requested=%zu scratch_bytes=%zu "
+                                 "low_available_bytes=%llu waits=%zu\n",
+                         warmed, nw, 4 * scratch_bytes, (unsigned long long) (nw ? low : 0), waits);
+            return true;
+        }
         std::atomic<size_t> wi{0};
         std::vector<std::thread> wt;
         for (int t = 0; t < 12 && nw > 0; ++t)
@@ -9208,6 +9272,28 @@ struct Model::Impl {
         const bool arena_thp = tri_of(ds4_env("DS4_ARENA_THP")) == 1;
         std::fprintf(stderr, "ds4: copy arena: transparent huge pages %s\n",
                      arena_thp ? "requested (MAYA_DS4_ARENA_THP=1)" : "not requested (MAYA_DS4_ARENA_THP=1 requests them)");
+        bool incremental = false;
+        const bool arena_mlock = tri_of(ds4_env("DS4_ARENA_MLOCK")) == 1;
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        const char* bounded = ds4_env("DS4_COPY_INCREMENTAL");
+        if (bounded && std::strcmp(bounded, "1") == 0) {
+            const long page = sysconf(_SC_PAGESIZE);
+            const char* pin = std::getenv("DS4_COPY_PIN");
+            incremental = pack_mx && NH == 1 && !huge && !copy_swap && chunk > 0 && !zc_allowed() && !cp_pin_last() &&
+                          (!pin || std::atoi(pin) != 0) && page > 0 &&
+                std::all_of(L.begin(), L.end(), [&](const Layer& l) {
+                    if (n_copy[(size_t) l.il] == 0) return true;
+                    const size_t part = cp_lay[(size_t) l.il][3];
+                    return part && part <= kBoundedLoadBytes && part % (size_t) page == 0;
+                });
+            if (!incremental)
+                std::fprintf(stderr, "ds4: bounded expert load not available for this copy/pin configuration\n");
+        }
+#endif
+        if (arena_mlock && !incremental) {
+            err = "MAYA_DS4_ARENA_MLOCK requires the bounded Linux HIP copy arena";
+            return false;
+        }
         // each layer's slots: one block per node of (copies + spare) parts
         bool huge_short = false;   // (the pool ran out: said once)
         double huge_got = 0;       // (the bytes on huge pages)
@@ -9219,6 +9305,13 @@ struct Model::Impl {
             const int ns = n_copy[(size_t) l.il] + (n_copy[(size_t) l.il] > 0 ? spare_of(l) + (copy_swap ? 1 : 0) : 0);
             if (ns == 0) continue;
             const size_t part = cp_lay[(size_t) l.il][3], bytes = (size_t) ns * part;
+            if (incremental) {
+                // Reserve only slot metadata. The current span is mapped and pinned just before its read.
+                first[(size_t) l.il] = (int) ram_part.size();
+                ram_part.resize(ram_part.size() + (size_t) ns);
+                if (spare_of(l)) copy_spare[(size_t) l.il] = first[(size_t) l.il] + n_copy[(size_t) l.il];
+                continue;
+            }
             std::array<uint8_t*, kMaxNH> base{};
             bool ok = true;
             for (int X = 0; X < NH && ok; ++X) {
@@ -9277,57 +9370,174 @@ struct Model::Impl {
             if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
             return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
         });
-        std::atomic<size_t> ji{0};
         std::atomic<bool> bad{false};
         std::atomic<int64_t> done_b{0};
         const bool drop_cache = load_drop_cache();
-        std::vector<std::thread> th;
-        for (int t = 0; t < 12 && !jobs.empty(); ++t)
-            th.emplace_back([&] {
-                std::vector<uint8_t> direct_staging;   // thread-local scratch; never aliases NUMA model storage
-                std::vector<uint8_t> packed_source;
-                for (size_t i; (i = ji.fetch_add(1)) < jobs.size() && !bad.load();) {
-                    const Job& j = jobs[i];
-                    const Layer& l = L[(size_t) j.layer];
-                    if (mx_packed_slot(j.slot)) {
-                        packed_source.resize(l.blob);
-                        if (!read_mx_file(l, j.e, packed_source.data())) bad.store(true);
-                        else blob_to_ram(l, packed_source.data(), j.slot);
-                    } else for (int r = 0; r < 3; ++r) {
-                        const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
-                        for (int X = 0; X < NH; ++X) {
-                            const uint64_t off = l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r] + (uint64_t) X * nb;
-                            auto* dst = ram_part[(size_t) j.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
-                            const os::fd_t dfd = (size_t) l.mx_file[r] < pk.dfds.size() ? pk.dfds[(size_t) l.mx_file[r]] : os::kBadFd;
-                            if (direct_copy && os::copy_direct(dfd, off, nb, dst, direct_staging)) {
-                                direct_copy_bytes.fetch_add(nb, std::memory_order_relaxed);
-                            } else {
-                                if (direct_copy) buffered_fallback_bytes.fetch_add(nb, std::memory_order_relaxed);
-                                if (!pk.read_at(l.mx_file[r], off, nb, dst)) bad.store(true);
-                            }
-                        }
+        const auto release_source = [&](const Job& j) {
+            const Layer& l = L[(size_t) j.layer];
+            uint64_t hinted = 0;
+            for (int r = 0; r < 3; ++r) {
+                const uint64_t bytes = (uint64_t) (mx_n(r) / NH) * mx_row_b(l, r) * NH;
+                hinted += os::release_copied_cache(pk.fds[(size_t) l.mx_file[r]],
+                    pk.maps[(size_t) l.mx_file[r]].first,
+                    l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r], bytes);
+            }
+            return hinted;
+        };
+        const auto copy_job = [&](size_t i, std::vector<uint8_t>& direct_staging, std::vector<uint8_t>& packed_source) {
+            const Job& j = jobs[i];
+            const Layer& l = L[(size_t) j.layer];
+            if (mx_packed_slot(j.slot)) {
+                packed_source.resize(l.blob);
+                if (!read_mx_file(l, j.e, packed_source.data())) bad.store(true);
+                else blob_to_ram(l, packed_source.data(), j.slot);
+            } else for (int r = 0; r < 3; ++r) {
+                const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
+                for (int X = 0; X < NH; ++X) {
+                    const uint64_t off = l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r] + (uint64_t) X * nb;
+                    auto* dst = ram_part[(size_t) j.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
+                    const os::fd_t dfd = (size_t) l.mx_file[r] < pk.dfds.size() ? pk.dfds[(size_t) l.mx_file[r]] : os::kBadFd;
+                    if (direct_copy && os::copy_direct(dfd, off, nb, dst, direct_staging)) {
+                        direct_copy_bytes.fetch_add(nb, std::memory_order_relaxed);
+                    } else {
+                        if (direct_copy) buffered_fallback_bytes.fetch_add(nb, std::memory_order_relaxed);
+                        if (!pk.read_at(l.mx_file[r], off, nb, dst)) bad.store(true);
                     }
-                    // Both NUMA halves of all three matrices must be copied before releasing any source pages.
-                    // Partial edge pages are retained, so adjacent experts/tensors are never discarded by this hint.
-                    // (#434's MAYA_DS4_LOAD_DROP_CACHE, on by default, and DS4_COPY_DROP_CACHE=1 both take this release:
-                    // without it the pack's copies and their cache held twice reclaim in this thread)
-                    if ((drop_copy_cache || drop_cache) && !bad.load()) {
-                        uint64_t hinted = 0;
-                        for (int r = 0; r < 3; ++r) {
-                            const uint64_t nb = (uint64_t) (mx_n(r) / NH) * mx_row_b(l, r) * NH;
-                            hinted += os::release_copied_cache(pk.fds[(size_t) l.mx_file[r]],
-                                                              pk.maps[(size_t) l.mx_file[r]].first,
-                                                              l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r], nb);
-                        }
-                        cache_hint_bytes.fetch_add(hinted, std::memory_order_relaxed);
-                    }
-                    const int64_t db = done_b.fetch_add((int64_t) l.blob) + (int64_t) l.blob;
-                    if (o.verbose && i % 2048 == 0)
-                        std::fprintf(stderr, "ds4: copying experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
-                                     db / 1e6 / std::max(1.0, now_ms() - t0));
                 }
-            });
-        for (auto& t : th) t.join();
+            }
+            // Release whole source pages after all parts have been copied. DONTNEED is advisory.
+            if ((drop_copy_cache || drop_cache || incremental) && !bad.load())
+                cache_hint_bytes.fetch_add(release_source(j), std::memory_order_relaxed);
+            const int64_t db = done_b.fetch_add((int64_t) l.blob) + (int64_t) l.blob;
+            if (o.verbose && i % 2048 == 0)
+                std::fprintf(stderr, "ds4: copying experts %zu / %zu (%.1f GB, %.2f GB/s)\n", i, jobs.size(), db / 1e9,
+                             db / 1e6 / std::max(1.0, now_ms() - t0));
+        };
+        if (incremental) {
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+            // Keep the hot-layout decisions by expert, while contiguous destinations follow file order.
+            const auto by_hot_slot = mx_packed_slots;
+            std::vector<int> next = first;
+            for (Job& j : jobs) {
+                const bool packed = by_hot_slot[(size_t) j.slot] != 0;
+                j.slot = next[(size_t) j.layer]++;
+                mx_packed_slots[(size_t) j.slot] = packed;
+            }
+            std::vector<int> read_fds;
+            for (size_t f = 0; f < pk.fds.size(); ++f) {
+                const auto fd = f < pk.pfds.size() && pk.pfds[f] != os::kBadFd ? pk.pfds[f] : pk.fds[f];
+                if (posix_fadvise((int) fd, 0, 0, POSIX_FADV_RANDOM) == 0) read_fds.push_back((int) fd);
+            }
+            int original_device = devs.front().id;
+            (void) cudaGetDevice(&original_device);
+            const bool selected = cudaSetDevice(devs.front().id) == cudaSuccess;
+            const unsigned pin_flags = copy_pin_flags(cudaHostRegisterPortable);
+            Pool loaders(4, {}, 50);
+            uint64_t low = ~uint64_t{0}, pinned_bytes = 0;
+            size_t batches = 0, waits = 0, prev_begin = 0, prev_end = 0;
+            bool pressure_ok = true;
+            bool pin_ok = selected;
+            for (size_t begin = 0; begin < jobs.size() && !bad.load() && pin_ok;) {
+                const int il = jobs[begin].layer;
+                const Layer& l = L[(size_t) il];
+                const size_t part = cp_lay[(size_t) il][3];
+                const size_t limit = kBoundedLoadBytes / part;
+                size_t end = begin + 1;
+                while (end < jobs.size() && end - begin < limit && jobs[end].layer == il) ++end;
+                const bool last = end == jobs.size() || jobs[end].layer != il;
+                size_t pin_count = end - begin;
+                const bool extra_spare = last && spare_of(l) && pin_count == limit;
+                if (last && spare_of(l) && !extra_spare) ++pin_count;
+                const auto revisit = [&] {
+                    for (size_t i = prev_begin; i < prev_end; ++i) (void) release_source(jobs[i]);
+                };
+                const auto pin_span = [&](int first_slot, size_t count) {
+                    const size_t bytes = part * count;
+                    if (!bounded_load_room(bytes, revisit, low, waits)) {
+                        pressure_ok = false;
+                        return false;
+                    }
+                    auto* memory = (uint8_t*) node_map(bytes, 0, 1, arena_thp);
+                    if (!memory) return false;
+                    // Register the empty span before filling it. GPU DMA does not
+                    // refresh the CPU page-table accessed bits used by Linux reclaim.
+                    // The memory lock keeps these KFD USERPTR pages resident even
+                    // when MGLRU sees the GPU-heavy copied arena as cold.
+                    if (arena_mlock && mlock(memory, bytes) != 0) {
+                        const int lock_error = errno;
+                        struct rlimit limit{};
+                        if (getrlimit(RLIMIT_MEMLOCK, &limit) == 0)
+                            std::fprintf(stderr, "DS4_ARENA_MLOCK span_bytes=%zu locked_bytes=%llu "
+                                                 "soft_limit_bytes=%llu errno=%d\n",
+                                         bytes, (unsigned long long) pinned_bytes,
+                                         (unsigned long long) limit.rlim_cur, lock_error);
+                        err = std::string("could not lock bounded expert span: ") + std::strerror(lock_error);
+                        os::anon_free(memory, bytes);
+                        return false;
+                    }
+                    if (cudaHostRegister(memory, bytes, pin_flags) != cudaSuccess) {
+                        (void) cudaGetLastError();
+                        os::anon_free(memory, bytes);
+                        return false;
+                    }
+                    ram_chunks.push_back(memory);
+                    ram_chunk_bytes.push_back(bytes);
+                    incremental_copy_pins.push_back(memory);
+                    pinned_bytes += bytes;
+                    for (size_t i = 0; i < count; ++i)
+                        ram_part[(size_t) first_slot + i][0] = memory + i * part;
+                    return true;
+                };
+                pin_ok = pin_span(jobs[begin].slot, pin_count);
+                if (!pin_ok) break;
+                const std::function<void(int)> load = [&](int i) {
+                    thread_local std::vector<uint8_t> direct_staging, packed_source;
+                    copy_job(begin + (size_t) i, direct_staging, packed_source);
+                };
+                loaders.start((int) (end - begin), load);
+                loaders.wait();
+                if (bad.load()) break;
+                prev_begin = begin;
+                prev_end = end;
+                if (extra_spare && !(pin_ok = pin_span(jobs[end - 1].slot + 1, 1))) break;
+                if (!bounded_load_room(0, revisit, low, waits)) {
+                    pressure_ok = false;
+                    break;
+                }
+                ++batches;
+                begin = end;
+            }
+            for (int fd : read_fds) (void) posix_fadvise(fd, 0, 0, POSIX_FADV_NORMAL);
+            (void) cudaSetDevice(original_device);
+            // Successful spans remain owned by the model and unwind in its destructor if startup fails.
+            if (!pressure_ok) {
+                err = "bounded copied-expert load could not retain the 12 GiB host memory floor";
+                return false;
+            }
+            if (!pin_ok) {
+                if (err.empty()) err = "could not allocate and register an empty bounded expert span";
+                return false;
+            }
+            cp_dma = !incremental_copy_pins.empty();
+            std::fprintf(stderr,
+                         "DS4_COPY_INCREMENTAL batches=%zu max_batch_bytes=%zu low_available_bytes=%llu waits=%zu "
+                         "pinned_bytes=%llu elapsed_ms=%.1f pin_first=1\n",
+                         batches, kBoundedLoadBytes, (unsigned long long) low, waits,
+                         (unsigned long long) pinned_bytes, now_ms() - t0);
+            if (arena_mlock)
+                std::fprintf(stderr, "DS4_ARENA_MLOCK locked_bytes=%llu\n", (unsigned long long) pinned_bytes);
+#endif
+        } else {
+            std::atomic<size_t> next{0};
+            std::vector<std::thread> loaders;
+            for (int t = 0; t < 12 && !jobs.empty(); ++t)
+                loaders.emplace_back([&] {
+                    std::vector<uint8_t> direct_staging, packed_source;
+                    for (size_t i; (i = next.fetch_add(1)) < jobs.size() && !bad.load();)
+                        copy_job(i, direct_staging, packed_source);
+                });
+            for (auto& loader : loaders) loader.join();
+        }
         if (bad.load()) {
             err = "copying the CPU lane's experts from the model's files failed";
             return false;
@@ -9350,8 +9560,10 @@ struct Model::Impl {
             std::fprintf(stderr, "ds4: packed MXFP4 RAM cache holds %zu of %zu experts in TP2 GPU layouts, keeping %d per layer in CPU layout\n",
                          (size_t) std::count(mx_packed_slots.begin(), mx_packed_slots.end(), 1), jobs.size(), keep_cpu_layout);
         ram_held = (int) jobs.size();
-        zc_pin();
-        if (!cp_pin_last()) cp_pin();   // (else at the load's end: #589)
+        if (!incremental) {
+            zc_pin();
+            if (!cp_pin_last()) cp_pin();   // (else at the load's end: #589)
+        }
         double cb = 0;
         for (const Job& j : jobs) cb += (double) L[(size_t) j.layer].blob;
         char hp[64] = "";
