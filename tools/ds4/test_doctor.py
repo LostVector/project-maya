@@ -169,7 +169,7 @@ class DoctorTests(unittest.TestCase):
         out=io.StringIO()
         with patch.object(doctor,"Host",return_value=self.host), patch.dict("os.environ",self.env,clear=True), \
                 contextlib.redirect_stderr(out):
-            self.assertEqual(doctor.main(["--startup","--mmap-experts","off"]),0)
+            self.assertEqual(doctor.main(["--startup","--backend","hip","--mmap-experts","off"]),0)
         lines=out.getvalue().splitlines()
         self.assertEqual(len(lines),2)
         self.assertTrue(lines[0].startswith("ds4 doctor FAIL [memlock]"))

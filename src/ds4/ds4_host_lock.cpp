@@ -1,6 +1,8 @@
 // Linux HIP opt-in: lock DS4 host backing before KFD registration while preserving ROCm address aliases.
 // KFD can quiesce every GPU queue in the process when the MMU invalidates a registered page. mlock
 // keeps that memory resident. Whether compaction can migrate unevictable pages is a host policy.
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+
 #include <hip/hip_runtime_api.h>
 
 #include <sys/mman.h>
@@ -112,3 +114,5 @@ extern "C" hipError_t __wrap_hipHostUnregister(void* address) {
     if (enabled()) record("unregister", address, 0, 0, status, __builtin_return_address(0));
     return status;
 }
+
+#endif

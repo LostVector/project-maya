@@ -786,7 +786,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
       configure_file(cmake/ds4_doctor_script.hpp.in generated/ds4_doctor_script.hpp @ONLY)
       target_compile_definitions(maya-ds4 PRIVATE MAYA_DS4_DOCTOR_AVAILABLE=1)
     endif()
-    if(MAYA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(MAYA_ENABLE_HIP AND NOT MAYA_ENABLE_CUDA AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       # Keep the HIP host allocation API and its CPU/GPU virtual address aliases. Only the
       # native DS4 executable needs the process-local opt-in mlock and HIP ownership audit.
       target_sources(maya-ds4 PRIVATE src/ds4/ds4_host_lock.cpp)
