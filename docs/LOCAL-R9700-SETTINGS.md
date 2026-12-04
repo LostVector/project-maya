@@ -339,3 +339,7 @@ includes lane, helper, TCP and GPU wait state. Both switches default
 to off. The local 257-row resumed test cut TTFT from 9.134 to 3.933 s
 with the same first token and changes of up to 1.046 nats among its
 top-five log probabilities. The mixed-session retest was skipped.
+
+## Check this profile with the doctor
+
+Run `./maya.sh --doctor --backend hip --config /path/to/config.json` to check an intended launch, or use `--pid <native-maya-ds4-pid>` for the running engine. The report includes the warm-cache lock budget, current memlock limit, compaction policy, headroom, swap, THP, HSA SVM and driver provenance. The native engine emits warning and failure lines before loading. The staged R9700 profile uses `MAYA_DS4_ARENA_MLOCK=1`, `HSA_USE_SVM=0` and `vm.compact_unevictable_allowed=0`. PCIe stays unverified at idle. An Evo peer can be checked without opening its inference sockets. See [the DS4 doctor documentation](DS4-HOST-EXPERT-MEMORY.md#doctor-checks).

@@ -21,6 +21,7 @@
 // leaves this one past one of them goes back to it (ds4_marks.hpp).  `logprobs=<k>` (0 .. 20) asks for an
 // `LP <id> <logprob> <id>:<logprob> ...` line after each T line: the token's log-probability and its row's k most likely
 // (ds4_logprobs.hpp; INFO logprobs=20 says the engine has them).
+#include "ds4_doctor.hpp"
 #include "ds4_evt.hpp"
 #include "ds4_logprobs.hpp"
 #include "ds4_marks.hpp"
@@ -125,6 +126,7 @@ std::vector<int> parse_ids(const std::string& s) {
 }
 
 void usage() {
+    std::fprintf(stderr, "  maya-ds4 --doctor [--config FILE | --pid PID] [--json]  inspect host settings\n");
     std::fprintf(stderr,
                  "maya-ds4 --pack <model>/maya-ds4 [--gpus 0,1,...] [--max-context N] [--reserve-mib N]\n"
                  "           [--vram-experts F] [--cpu-threads N] [--expert-profile FILE|none] [--no-expert-cache] [--verbose]\n"
@@ -3794,6 +3796,8 @@ std::string shipped_profile(const char* argv0) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--doctor") == 0)
+        return maya::ds4::host_doctor(std::vector<std::string>(argv + 2, argv + argc));
     maya::platform::env_aliases();   // (MAYA_* settings under their older names too)
 #if defined(__linux__)
     // the kernel's NUMA balancing (kernel.numa_balancing=1) scans memory whose policy migrates on fault: every thread
@@ -4066,6 +4070,10 @@ int main(int argc, char** argv) {
     maya::ds4::Model m;
     std::string err;
     o.lookup = suffix_draft > 0;   // (its verify windows' buffers, with no drafter too)
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+    const char* mmap_mode = o.mmap_experts == 1 ? "on" : o.mmap_experts == 0 ? "off" : "auto";
+    (void) maya::ds4::host_doctor({"--mmap-experts", mmap_mode}, true);
+#endif
     if (!m.load(o, err)) {
         std::fprintf(stderr, "maya-ds4: %s\n", err.c_str());
         return 1;

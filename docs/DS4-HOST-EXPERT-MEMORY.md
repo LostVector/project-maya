@@ -21,3 +21,23 @@ Roll back the local setting by removing that file and running `sudo sysctl -w vm
 The production R9700 cutover verified every live registration against the engine's locked VMAs. The 15-minute KFD capture after readiness recorded zero USERPTR holds, and native swap remained at zero. Text and vision smoke requests both received Evo replies.
 
 The serving validation used the archived pin-first 200 GB arena build and ROCm 7.14. The all-buffer wrapper depends on the observed ROCm host-backing sequence. Recheck that sequence and mapped addresses after changing ROCm or the serving backend.
+
+## Doctor checks
+
+Use `./maya.sh --doctor` or `maya-ds4 --doctor` for a read-only Linux HIP check. Place `--doctor` first. The existing `./maya.sh --check` still checks GPU and setup prerequisites. The doctor uses the standard library through Python 3.10 or later. The Linux native executable embeds the same rules, so it can run from a prebuilt installation without a source checkout or a model.
+
+```sh
+./maya.sh --doctor --backend hip --config /path/to/config.json
+./maya.sh --doctor --backend hip --pid 12345 --json
+maya-ds4 --doctor --config /path/to/config.json
+```
+
+For a running engine, pass its native PID. The report uses the process's actual environment, memlock limit, locked bytes and swap. For a future launch, pass its config and run from the intended launch context so the inherited limit is representative. The projected lock and headroom checks use the decimal-GB warm cap and a 10 GB host-buffer allowance. Override the estimate with `--buffer-gb` when the workload has a measured buffer budget. A live projection credits the engine's existing locks so they are accounted for once. The local 212 GB warm-cap trial reached about 28 GiB MemAvailable, reduced the file cache, and regressed decode throughput in the reverse order. The doctor uses 30 GiB as an advisory threshold because a smaller file cache can increase refaults.
+
+If the lock limit is too low, run `sudo prlimit --pid "$$" --memlock=unlimited:unlimited` in the intended launch shell before launching Maya. For a service, apply the limit in its own launch context. On Linux HIP startup, the native CLI prints compact warning and failure findings before loading the model. It skips network checks and still lets the loader handle the actual resource requirements.
+
+PCIe speed and width are reported per AMD PCI function. The default report labels links `idle, unverified`. Run `--observe-pcie` while a normal short GPU workload is already active to sample its link under load. The doctor starts no GPU workload itself. Compare the endpoint's capability with the slot and upstream port wiring before treating a narrower loaded link as a fault.
+
+For an Evo peer, scope a link-local address with `--evo-interface` if needed. ICMP reports reachability and average RTT. Supply `--evo-ssh HOST --evo-service UNIT` for a read-only query of the worker's listener and running executable fingerprint, and `--evo-sha256 HASH` to verify it against a known build. The query uses an existing SSH host key. It leaves the worker's inference sockets alone.
+
+The driver check reports the loaded `amdgpu` srcversion and presence and value of `kfd_userptr_pin`. The known v3 test module can expose the parameter while pinning is disabled. The disk check runs only when the repository has a `check_storage.py` helper. The standalone command exits with status 1 for a failed check and status 0 for warnings or informational findings.

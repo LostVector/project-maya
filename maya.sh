@@ -3,6 +3,11 @@
 # model, builds the pack and starts the dashboard; later runs just start it.  ./maya.sh --help lists the options.
 # Nothing is installed system-wide: a missing Python is reported with the command that installs it.
 cd "$(dirname "$0")" || exit 1
+# Doctor uses only the standard library. Report without creating or repairing a venv.
+if [ "$1" = "--doctor" ]; then
+  shift
+  exec python3 tools/ds4/doctor.py "$@"
+fi
 # Python 3.10+ that can make a venv WITH pip: Debian/Ubuntu ship `venv` without `ensurepip` (that is the separate
 # python3-venv package), and a venv made without it has no pip
 ok_py() { "$1" -c 'import sys, venv, ensurepip; sys.exit(0 if sys.version_info >= (3, 10) else 1)' 2>/dev/null; }

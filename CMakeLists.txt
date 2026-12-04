@@ -779,6 +779,13 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      set(_maya_doctor_python "${CMAKE_CURRENT_SOURCE_DIR}/tools/ds4/doctor.py")
+      set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${_maya_doctor_python}")
+      file(READ "${_maya_doctor_python}" MAYA_DS4_DOCTOR_SCRIPT)
+      configure_file(cmake/ds4_doctor_script.hpp.in generated/ds4_doctor_script.hpp @ONLY)
+      target_compile_definitions(maya-ds4 PRIVATE MAYA_DS4_DOCTOR_AVAILABLE=1)
+    endif()
     if(MAYA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
       # Keep the HIP host allocation API and its CPU/GPU virtual address aliases. Only the
       # native DS4 executable needs the process-local opt-in mlock and HIP ownership audit.

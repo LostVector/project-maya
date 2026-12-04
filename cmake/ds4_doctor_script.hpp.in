@@ -1,0 +1,5 @@
+#pragma once
+namespace maya::ds4 {
+inline constexpr char doctor_script[] = R"MAYA_DOCTOR_PY(@MAYA_DS4_DOCTOR_SCRIPT@)MAYA_DOCTOR_PY";
+inline constexpr char doctor_repository[] = R"DOCTOR_PATH(@CMAKE_CURRENT_SOURCE_DIR@)DOCTOR_PATH";
+}
