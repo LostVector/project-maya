@@ -779,6 +779,15 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
     target_include_directories(maya-ds4 PRIVATE ${CMAKE_CURRENT_BINARY_DIR}/generated)
     target_link_libraries(maya-ds4 PRIVATE maya_kernels maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
                           ${_maya_gpu_blas_target})
+    if(MAYA_ENABLE_HIP AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
+      # Keep the HIP host allocation API and its CPU/GPU virtual address aliases. Only the
+      # native DS4 executable needs the process-local opt-in mlock and HIP ownership audit.
+      target_sources(maya-ds4 PRIVATE src/ds4/ds4_host_lock.cpp)
+      target_link_libraries(maya-ds4 PRIVATE ${CMAKE_DL_LIBS})
+      foreach(_maya_host_api IN ITEMS hipHostMalloc hipHostRegister hipHostUnregister hipHostFree hipFreeHost)
+        target_link_options(maya-ds4 PRIVATE "LINKER:--wrap=${_maya_host_api}")
+      endforeach()
+    endif()
     if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)   # (the prompt path's dense GEMMs: ds4_lt.cu)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS MAYA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(maya-ds4 PRIVATE roc::hipblaslt)
