@@ -14,6 +14,7 @@ G53_MODELS); every name used before still works.
     ./maya.sh                 the first run sets everything up and starts the dashboard; later runs just start it
     ./maya.sh --setup         set up again (other GPUs, another context length, another model folder)
     ./maya.sh --check         only check this PC
+    ./maya.sh --doctor        report DS4 host-memory and KFD settings without starting Maya
     ./maya.sh --backend hip --gpu 0 --check    check an RX 7900 XT / XTX with system ROCm 7
 
 On Windows START-MAYA.bat takes the same options.  Both make the private Python environment (.venv) and run this
@@ -11919,6 +11920,9 @@ def model_option(a) -> str | None:
 
 
 def main() -> int:
+    if len(sys.argv) > 1 and sys.argv[1] == "--doctor":
+        from tools.ds4 import doctor
+        return doctor.main(sys.argv[2:])
     N.alias_env(os.environ)   # (MAYA_* settings under the names the code and the engines read, for all it starts)
     stop_signals()            # (SIGTERM / SIGHUP stop it as Ctrl+C does: the server it runs with it)
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -11931,6 +11935,7 @@ def main() -> int:
                          "asks for it, off by default) or left out (off). Not given: a new config loads it, a setup "
                          "again keeps what its config had")
     ap.add_argument("--check", action="store_true", help="only check this PC and exit")
+    ap.add_argument("--doctor", action="store_true", help="DS4 host checks, put --doctor before its options")
     ap.add_argument("--no-start", action="store_true", help="set up, but do not start the dashboard")
     ap.add_argument("--yes", action="store_true",
                     help="take the recommended answers (the model download still needs --download-model)")
@@ -12102,6 +12107,8 @@ def main() -> int:
                                               "--port, --host, --api-key, --gpus, and the few written into the config, "
                                               "such as --parallel); add --setup to set up again with them")
     a = ap.parse_args()
+    if a.doctor:
+        ap.error("put --doctor before its options")
     if a.full_build_output:
         os.environ["MAYA_BUILD_OUTPUT"] = "full"
     why = model_option(a)
