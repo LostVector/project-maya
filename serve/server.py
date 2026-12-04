@@ -1016,6 +1016,14 @@ def deepseek_restore_points(ids, user_id, system_id=None, tail=512, least=RESTOR
     return out
 
 
+def generation_header_boundary(ids, headers) -> int:
+    """Offset of a complete, nonempty assistant header appended by the template."""
+    for header in headers:
+        if 2 <= len(header) <= 8 and len(ids) > len(header) and tuple(ids[-len(header):]) == header:
+            return len(ids) - len(header)
+    return 0
+
+
 HY4_MEASURE_LEFT = re.compile(r"measuring this PC: (\d+) of (\d+) choices done in \d+ s - about (\d+) s more")
 # (roughly how long maya-hy4's first-start measurements take - measured on a GPU holding the whole model and on GPUs
 #  with the CPU lane; tools/setup_bridge.py's HY4_TRIAL_TIME / HY4_LANE_TIME are the same)
@@ -1599,9 +1607,10 @@ class StrataEngine:
         def pos(v):
             return isinstance(v, int) and not isinstance(v, bool) and v > 0
         marks = [p for p in pts.get("marks") or () if pos(p)]
-        tail, shared = pts.get("tail"), pts.get("shared")
+        tail, shared, endmark = pts.get("tail"), pts.get("shared"), pts.get("endmark")
         return ((" marks=" + ",".join(str(p) for p in marks) if marks else "") +
-                (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else ""))
+                (f" tail={tail}" if pos(tail) else "") + (f" shared={shared}" if pos(shared) else "") +
+                (f" endmark={endmark}" if pos(endmark) else ""))
 
     @staticmethod
     def logprob_key(sampling: dict) -> str:
@@ -3039,6 +3048,12 @@ class Service:
         # DeepSeek's turn openers: where its last user turn starts and its system prompt ends (MAYA_DS4_RESTORE_POINTS)
         self.ds_user_id = (_special_ids("<｜User｜>") or [None])[0]
         self.ds_system_id = (_special_ids("<｜System｜>") or [None])[0]
+        self.ds_generation_headers = ()
+        if getattr(template, "deepseek", False):
+            assistant = _special_ids("<｜Assistant｜>")
+            self.ds_generation_headers = tuple(tuple(assistant + suffix)
+                                               for suffix in (_special_ids("<think>"), _special_ids("</think>"))
+                                               if assistant and suffix)
         # ... and a model that spells a role marker out of ordinary pieces ('<|', 'user', '|>') has ended its turn just
         # the same: the text stops there.  Only markers that are special tokens in this vocabulary count.
         self.stop_texts = [s for s in ("<|user|>", "<|observation|>", "<|endoftext|>", "<｜end▁of▁sentence｜>", "<｜User｜>",
@@ -5083,8 +5098,13 @@ class Service:
                     sampling = {k: v for k, v in sampling.items() if k != "_restore"}
                 on, tail = restore_point_settings()
                 if on and getattr(self.template, "deepseek", False):
+                    endmark = 0
+                    if (getattr(self.engine, "info", None) or {}).get("exact_end_resume") == 1:
+                        endmark = generation_header_boundary(ids, self.ds_generation_headers)
                     pts = (deepseek_restore_points_fast if prompt_memo_on() and isinstance(ids, list)
-                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, tail)
+                           else deepseek_restore_points)(ids, self.ds_user_id, self.ds_system_id, 0 if endmark else tail)
+                    if endmark:
+                        pts["endmark"] = endmark
                     if pts:
                         sampling = {**(sampling or {}), "_restore": pts}
 

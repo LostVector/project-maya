@@ -582,6 +582,7 @@ struct Req {
     // tail=<pos>: the point near the prompt's tail (MAYA_DS4_RESTORE_TAIL), kept as the marks are unless its read stop
     // costs more on this PC than reading its tokens again (TailCost, ds4_marks.hpp); -1: none
     long long tail = -1;
+    long long endmark = -1;
     // logprobs=<k> (0 .. 20; the server's OpenAI logprobs / top_logprobs): after each T line an LP line - the token's
     // logprob and its row's k most likely (ds4_logprobs.hpp); -1: none, the request exactly as without
     int logprobs = -1;
@@ -728,6 +729,7 @@ bool parse_gen(const std::string& line, Req& r, bool geni) {
                 if (x > 0) r.marks.push_back(x);
         } else if (k == "shared") r.shared = std::atoll(v.c_str());
         else if (k == "tail") r.tail = std::atoll(v.c_str());
+        else if (k == "endmark") r.endmark = std::atoll(v.c_str());
         else if (k == "logprobs") {
             const int n = std::atoi(v.c_str());
             r.logprobs = n < 0 ? -1 : std::min(n, maya::ds4::kTopLogprobs);
@@ -812,6 +814,9 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
     for (const std::string& l : m.info_lines()) std::printf("%s\n", l.c_str());
     std::printf("INFO logprobs=%d\n", maya::ds4::kTopLogprobs);   // (GEN logprobs=<k>: LP lines, k at most this)
     std::printf("INFO logit_bias=1\n");   // (GEN logit_bias=<id>:<bias>,...: added to the logits of every pick)
+    const char* exact_end_env = ds4_env("DS4_EXACT_END_RESUME");
+    const bool exact_end_resume = exact_end_env && std::strcmp(exact_end_env, "1") == 0;
+    if (exact_end_resume) std::printf("INFO exact_end_resume=1\n");
     // (#1026: this start came out short of --reserve-mib - the server starts the engine once more, which keeps it)
     if (m.reserve_short_mib() > 0) std::printf("INFO reserve_short=%d\n", m.reserve_short_mib());
     if (m.ablate_loaded())   // (--ablate: GEN ablate=0|1 turns its projection off / on for the request)
@@ -1549,8 +1554,6 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v == nullptr || std::atoi(v) != 0;
     }();
     maya::ds4::TailCost tail_cost;
-    const char* exact_end_env = ds4_env("DS4_EXACT_END_RESUME");
-    const bool exact_end_resume = exact_end_env && std::strcmp(exact_end_env, "1") == 0;
     struct PromptEndLogits {
         std::vector<float> row;
         size_t at = 0;
@@ -1735,6 +1738,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the tail point (tail=): only where the read reaches it, and - once two reads measured it - where its run
         // costs no more than reading its tokens again (TailCost: most experts outside VRAM make it a whole pass)
         std::vector<int64_t> asked = r.marks;
+        const int64_t boundary = exact_end_resume && pics.empty() ? r.endmark : -1;
         if (r.tail > (long long) from && r.tail < (long long) r.ids.size() - 1 && m.marks_cap() > 0) {
             const bool was = tail_cost.costly();
             if (!tail_auto || tail_cost.keep()) asked.push_back(r.tail);
@@ -1749,10 +1753,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 said_off = true;
             }
         }
-        if ((!asked.empty() || r.shared >= 0) && m.marks_cap() > 0) {
+        if ((!asked.empty() || r.shared >= 0 || boundary > 0) && m.marks_cap() > 0) {
             std::vector<std::pair<int64_t, int64_t>> spans;
             for (const Pic& q : pics) spans.push_back({q.start, (int64_t) q.len});
-            cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16, spans);
+            cuts = maya::ds4::mark_plan(asked, r.shared, (int64_t) from, (int64_t) r.ids.size(), m.marks_cap(), 16,
+                                      spans, boundary);
             for (const maya::ds4::MarkAt& c : cuts)
                 if (c.pos == (int64_t) r.tail && c.pos > (int64_t) from) P.tail_at = c.pos;   // (the plan kept it there)
             static bool said = false;

@@ -120,6 +120,14 @@ int main() {
     assert(!maya::ds4::reuse_prompt_end(32768, 32768, 32258));
     assert(!maya::ds4::reuse_prompt_end(0, 32768, 32768));
     assert(!maya::ds4::reuse_prompt_end(0, 0, 0));
+    {
+        const auto plan = mark_plan({32760}, -1, 32755, 32770, 1, 16, {}, 32768);
+        assert(plan.size() == 1 && plan[0].pos == 32768);
+        const auto ordinary = mark_plan({32760}, -1, 32755, 32770, 1, 16);
+        assert(ordinary.size() == 1 && ordinary[0].pos == 32755);
+        assert(mark_plan({}, -1, 32769, 32770, 1, 16, {}, 32768).empty());
+        assert(mark_plan({}, -1, 0, 32770, 0, 16, {}, 32768).empty());
+    }
     // latest_point: the latest at or before the limit and the state's position; -1 entries and later ones never
     assert(latest_point({}, 100, 100) == -1);
     assert(latest_point({-1, -1, -1}, 100, 100) == -1);

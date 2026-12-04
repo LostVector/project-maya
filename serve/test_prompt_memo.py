@@ -30,8 +30,8 @@ sys.path.insert(0, str(ROOT))
 sys.path.insert(0, str(ROOT / "tools"))
 from serve import loop_guard  # noqa: E402
 from serve.frontend import ChatTemplate, LiteralMemo, literal_tags, mark_literals, openai_to_messages  # noqa: E402
-from serve.server import (MockEngine, Service, deepseek_restore_points, deepseek_restore_points_fast,  # noqa: E402
-                          join_ids_memo)
+from serve.server import (MockEngine, Service, StrataEngine, deepseek_restore_points, deepseek_restore_points_fast,  # noqa: E402
+                          generation_header_boundary, join_ids_memo)
 from strata_tokenizer import BYTE_TO_UNICODE, Tokenizer  # noqa: E402
 
 # (template, pre-tokenizer, CONTROL literals (type 3), USER_DEFINED literals (type 4)) - each model's own
@@ -345,6 +345,14 @@ class LiteralMemoSame(unittest.TestCase):
 
 
 class RestorePointsFast(unittest.TestCase):
+    def test_generation_header_boundary(self):
+        headers = ((101, 102), (101, 103))
+        self.assertEqual(generation_header_boundary([1, 2, 3, 101, 102], headers), 3)
+        self.assertEqual(generation_header_boundary([1, 2, 101, 103], headers), 2)
+        self.assertEqual(generation_header_boundary([1, 101, 102, 3], headers), 0)
+        self.assertEqual(generation_header_boundary([101, 102], headers), 0)
+        self.assertEqual(StrataEngine.restore_keys({"_restore": {"endmark": 3}}), " endmark=3")
+
     def test_the_same_as_the_original(self):
         rng = random.Random(7)
         for _ in range(3000):

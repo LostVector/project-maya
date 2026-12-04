@@ -47,7 +47,8 @@ struct MarkAt {
 // first is kept, with the second's role too.  At most `cap`: the shared start first, then the latest.
 inline std::vector<MarkAt> mark_plan(const std::vector<int64_t>& asked, int64_t shared, int64_t from, int64_t total,
                                      int cap, int64_t gap,
-                                     const std::vector<std::pair<int64_t, int64_t>>& spans = {}) {
+                                     const std::vector<std::pair<int64_t, int64_t>>& spans = {},
+                                     int64_t boundary = -1) {
     std::vector<MarkAt> v;
     if (cap <= 0 || from < 0 || total - from < 2) return v;
     const auto add = [&](int64_t p, bool sh) {
@@ -71,6 +72,20 @@ inline std::vector<MarkAt> mark_plan(const std::vector<int64_t>& asked, int64_t 
     while ((int) out.size() > cap) {   // (the earliest that is not the shared start goes first)
         auto it = std::find_if(out.begin(), out.end(), [](const MarkAt& m) { return !m.shared; });
         out.erase(it == out.end() ? out.begin() : it);
+    }
+    // Preserve the exact position one short generation header precedes. Use an ordinary mark slot.
+    if (boundary > 0 && boundary >= from && boundary >= total - 8 && boundary < total - 1) {
+        const auto at = std::lower_bound(out.begin(), out.end(), boundary,
+                                         [](const MarkAt& mark, int64_t pos) { return mark.pos < pos; });
+        if (at == out.end() || at->pos != boundary) {
+            if ((int) out.size() == cap) {
+                const auto victim = std::find_if(out.begin(), out.end(), [](const MarkAt& m) { return !m.shared; });
+                out.erase(victim == out.end() ? out.begin() : victim);
+            }
+            out.insert(std::lower_bound(out.begin(), out.end(), boundary,
+                                       [](const MarkAt& mark, int64_t pos) { return mark.pos < pos; }),
+                       {boundary, false});
+        }
     }
     return out;
 }
