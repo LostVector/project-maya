@@ -114,6 +114,12 @@ std::vector<int> cat(std::vector<int> a, const std::vector<int>& b) {
 }  // namespace
 
 int main() {
+    assert(maya::ds4::reuse_prompt_end(32768, 32768, 32768));
+    assert(!maya::ds4::reuse_prompt_end(32768, 33068, 32768));
+    assert(!maya::ds4::reuse_prompt_end(32768, 32770, 32770));
+    assert(!maya::ds4::reuse_prompt_end(32768, 32768, 32258));
+    assert(!maya::ds4::reuse_prompt_end(0, 32768, 32768));
+    assert(!maya::ds4::reuse_prompt_end(0, 0, 0));
     // latest_point: the latest at or before the limit and the state's position; -1 entries and later ones never
     assert(latest_point({}, 100, 100) == -1);
     assert(latest_point({-1, -1, -1}, 100, 100) == -1);

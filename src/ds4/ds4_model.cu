@@ -25233,6 +25233,20 @@ void Model::set_logprobs(int k, int force) {
 }
 const std::vector<LogprobRow>& Model::logprobs() const { return p_->lp_rows; }
 bool Model::logits(std::vector<float>& out) { return p_->logits(out); }
+bool Model::save_prompt_logits(std::vector<float>& out) {
+    return !p_->part_link() && p_->n_logits == 1 && !p_->logits_all && p_->logits(out);
+}
+bool Model::load_prompt_logits(const std::vector<float>& in) {
+    Impl& p = *p_;
+    if (in.size() != (size_t) p.g.vocab || p.part_link()) return false;
+    auto& d = p.devs[(size_t) p.head_dev];
+    cudaSetDevice(d.id);
+    if (cudaMemcpyAsync(d.logits, in.data(), in.size() * sizeof(float), cudaMemcpyHostToDevice, d.st) != cudaSuccess ||
+        cudaStreamSynchronize(d.st) != cudaSuccess) return false;
+    p.n_logits = 1;
+    p.logits_all = false;
+    return true;
+}
 int Model::image_token() const { return p_->img_tok; }
 int Model::dim() const { return p_->g.dim; }
 bool Model::encode_image(const uint8_t* rgb, int width, int height, std::vector<uint16_t>& span, std::string& err) {

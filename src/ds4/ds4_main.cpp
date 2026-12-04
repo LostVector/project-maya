@@ -1531,6 +1531,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         size_t done = 0;         // the prompt's tokens in the state so far
         size_t next_pp = 0;      // (the next PP line's)
         bool continued = false;  // (the conversation goes on - its anchor stays)
+        bool load_end_logits = false;
         bool prefill_admitted = false, wide_prefill = false;
         std::vector<Pic> pics;
         std::vector<maya::ds4::MarkAt> cuts;   // the restore points the read stops at (ds4_marks.hpp)
@@ -1548,6 +1549,16 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         return v == nullptr || std::atoi(v) != 0;
     }();
     maya::ds4::TailCost tail_cost;
+    const char* exact_end_env = ds4_env("DS4_EXACT_END_RESUME");
+    const bool exact_end_resume = exact_end_env && std::strcmp(exact_end_env, "1") == 0;
+    struct PromptEndLogits {
+        std::vector<float> row;
+        size_t at = 0;
+    };
+    std::vector<PromptEndLogits> prompt_logits((size_t) m.seq_count());
+    const auto bound_logits = [&]() -> PromptEndLogits& {
+        return prompt_logits[(size_t) std::max(0, m.seq_bound())];
+    };
     const auto prompt_begin = [&](Req& r, bool geni, const std::string& tag, Prompt& P) -> bool {
         const double t0 = now_ms();
         P.t0 = t0;
@@ -1597,7 +1608,17 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         // the conversation continues, reused in place - a conversation has to be in the model first: a fresh engine
         // (the start of a run, so every restart) holds 0 tokens, and every prompt "continues" that to token 0; taken
         // as a continuation, the take below would never run for the folder's conversations, the case they are for
-        if (!state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size()) {
+        auto& cached = bound_logits();
+        const size_t logits_at = cached.at;
+        cached.at = 0;
+        const bool exact_repeat = maya::ds4::reuse_prompt_end(c, r.ids.size(), logits_at) &&
+            held.empty() && pics.empty() && !abl && !state_is_prefix &&
+            (m.pos() == (int64_t) logits_at || m.restorable((int64_t) logits_at) == (int64_t) logits_at);
+        if (exact_repeat && (m.pos() == (int64_t) logits_at || m.restore((int64_t) logits_at))) {
+            from = logits_at;
+            continued = true;
+            P.load_end_logits = true;
+        } else if (!state_is_prefix && n_state > 0 && c == n_state && n_state < r.ids.size()) {
             from = n_state;
             continued = true;
         }
@@ -1786,7 +1807,11 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         }();
         m.set_cancel(stop_now);
         std::string err;
-        bool ok = true, stopped = false;
+        bool ok = true, stopped = P.load_end_logits && stop_now();
+        if (P.load_end_logits && !stopped && !m.load_prompt_logits(bound_logits().row)) {
+            err = "could not restore the exact prompt's logits";
+            ok = false;
+        }
         while (ok && P.done < total) {
             if (stop_now()) {
                 stopped = true;
@@ -1949,6 +1974,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             held = std::move(nh);
         }
         m.checkpoint(0);
+        auto& cached = bound_logits();
+        if (exact_end_resume && held.empty() && (P.load_end_logits || m.save_prompt_logits(cached.row))) {
+            cached.at = P.done;
+            if (std::getenv("DS4_TURN_TRACE"))
+                std::fprintf(stderr, "maya ds4 serve: saved exact prompt logits at %zu (%zu host bytes)\n",
+                             cached.at, cached.row.size() * sizeof(float));
+        }
         if (!P.continued) m.pin();   // (a new run of prompts: where it may be rendered again from)
     };
     const auto prompt_in = [&](Req& r, bool geni, const std::string& tag, const std::function<bool()>& stop_now,
@@ -2364,6 +2396,8 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 while (c < st.size() && c < r.ids.size() && st[c] == r.ids[c]) ++c;
                 int64_t u = 0;
                 if (!st.empty() && c == st.size() && st.size() < r.ids.size()) u = (int64_t) st.size();
+                else if (!geni && !r.cold && !m.ablate_loaded() && held.empty() &&
+                         maya::ds4::reuse_prompt_end(c, r.ids.size(), bound_logits().at)) u = (int64_t) c;
                 else if (c > 0) u = std::max<int64_t>(0, m.restorable((int64_t) std::min(c, r.ids.size() - 1)));
                 const bool better = best < 0 || u > best_u ||
                                     (u == best_u && (st.empty() != m.seq_tokens(best).empty()
@@ -2414,6 +2448,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                     if (copied) {
                         if (!state_is_a_prefix()) slot_put("");   // (the conversation the copy lands on goes to a
                                                                   //  slot first, as one a prompt leaves would)
+                        bound_logits().at = 0;
                         std::vector<maya::ds4::PicMark> marks;
                         if (!m.slot_load(buf.data(), buf.size(), src_len, e, &marks) || !marks.empty())
                             copied = false;   // (a load that stopped midway left a reset conversation)

@@ -229,6 +229,9 @@ public:
     const std::vector<LogprobRow>& logprobs() const;
     /// The last feed's logit rows on the host (rows x vocab floats).
     bool logits(std::vector<float>& out);
+    /// One row of unbiased prompt logits for an exact repeat with a local head.
+    bool save_prompt_logits(std::vector<float>& out);
+    bool load_prompt_logits(const std::vector<float>& in);
 
     /// The DSpark drafter (speculative decoding): its block size (0: not loaded), drafts for the positions after `y`
     /// (y: the token at pos(), not fed yet) with their confidences, and the verification of [y, drafts]: how many of the

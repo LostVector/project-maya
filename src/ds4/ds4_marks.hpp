@@ -19,6 +19,11 @@ namespace maya::ds4 {
 // the restore points a conversation keeps besides its three, at most (MAYA_DS4_RESTORE_POINTS is clamped to it)
 constexpr int kMarksMax = 16;
 
+// A prompt can be fully reused only when its entire prefix and its saved logits agree.
+inline bool reuse_prompt_end(size_t common, size_t prompt, size_t logits_at) {
+    return prompt > 0 && common == prompt && logits_at == prompt;
+}
+
 // the latest of the points `at` (positions; -1: none) at or before `limit` - where the state's tokens still agree with
 // the new prompt - and at or before the state's own position `pos`; the first of equal ones; -1: none
 inline int latest_point(const std::vector<int64_t>& at, int64_t limit, int64_t pos) {
