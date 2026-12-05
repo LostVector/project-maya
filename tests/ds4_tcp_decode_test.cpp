@@ -1,5 +1,6 @@
 #include "../src/ds4/ds4_usb4_prefill_pack.hpp"
 #include "../src/ds4/ds4_usb4_sessions.hpp"
+#include "../src/ds4/ds4_usb4_tp1.hpp"
 
 #include <limits>
 #include <stdexcept>
@@ -42,6 +43,53 @@ void exercise_prefill_pack() {
     expect(!pack(disagree, bounds, slots, 4, routes, weights, 4, 2, 2) &&
            disagree.skip.empty() && disagree.frames.empty(),
            "inconsistent routing must leave all work local");
+}
+
+void exercise_tp1_decode_balance() {
+    const std::array picks{
+        wire::Tp1DecodePick{10, 7, 0}, wire::Tp1DecodePick{10, 7, 1},
+        wire::Tp1DecodePick{11, 5, 1}, wire::Tp1DecodePick{12, -1, 0},
+    };
+    wire::Tp1DecodePolicy policy;
+    expect(wire::balance_tp1(picks, policy) == std::vector<bool>{true, true, false, false},
+           "single GPU balance selects whole experts, preserves unmapped work and leaves a residual");
+    policy.evo_base_us = 10000;
+    expect(wire::balance_tp1(picks, policy) == std::vector<bool>(picks.size()),
+           "slower link leaves all picks local");
+    expect(wire::balance_tp1({}, policy).empty(), "empty routed CPU lane has no RPC");
+}
+
+void exercise_tp1_prefill_finish() {
+    using namespace maya::ds4::evo_prefill;
+    const auto job = tp1_job(4);
+    expect(job->first_cancellable[0] == 4 && job->first_cancellable[1] < 0,
+           "single GPU owns the only copy frontier");
+    Work& work = job->work;
+    const std::array candidates{
+        EligibleExpert{3, 11, 1}, EligibleExpert{4, 12, 1}, EligibleExpert{5, 13, 2},
+    };
+    constexpr auto whole_bytes = wire::expert_bytes;
+    work.admission = admit(candidates, job->first_cancellable[0], 24, whole_bytes, {});
+    expect(work.admission.accepted.size() == 2 && work.admission.avoided_bytes_per_rank == 2 * whole_bytes,
+           "single GPU costs and saved bytes use whole experts past the copy frontier");
+
+    std::vector<int> retried;
+    float accumulator = 10.f;
+    const auto merge = [&](const Reply& reply) {
+        accumulator += reply.values.at(0);
+        return true;
+    };
+    const auto retry = [&](int slot) {
+        retried.push_back(slot);
+        accumulator += slot;
+        return true;
+    };
+    expect(finish_tp1(work, Reply{true, {9.f}, 1, 1000}, merge, retry) &&
+           accumulator == 19.f && retried.empty(), "successful prefill merges once without replay");
+    accumulator = 10.f;
+    expect(finish_tp1(work, Reply{false, {99.f}, 1, 12000}, merge, retry) &&
+           accumulator == 19.f && retried == std::vector<int>{4, 5},
+           "a timeout discards any partial wire results and replays each skipped whole expert once");
 }
 
 void exercise_newest_connection() {
@@ -272,6 +320,8 @@ void exercise_flapping() {
 int main() {
     try {
         exercise_prefill_pack();
+        exercise_tp1_decode_balance();
+        exercise_tp1_prefill_finish();
         exercise_reconnect();
         exercise_flapping();
         exercise_newest_connection();
