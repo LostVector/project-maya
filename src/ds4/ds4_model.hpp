@@ -417,6 +417,7 @@ public:
     std::string describe() const;
     /// INFO / VRAM lines for the server's Monitor.
     std::vector<std::string> info_lines() const;
+    std::string evo_stat() const;
     /// Where the main thread and each device's thread of a run of chunks are (any thread may ask; the serve watchdog's
     /// report of a request that stopped moving).
     std::string where() const;

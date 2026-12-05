@@ -279,6 +279,48 @@ export function tierTip(n, eng, {stale = false, disk = 0, helper = false} = {}) 
     return "Most misses come from RAM over PCIe: more VRAM (or a second GPU) keeps more experts on the card.";
   return "";
 }
+function EvoHelper({t, eng}) {
+  if (!eng.evo_configured) return null;
+  const n = (t && t.now) || {}, h = (t && t.history) || {};
+  const state = (phase) => {
+    if (!eng[`evo_${phase}_configured`]) return "off";
+    const key = `evo_${phase}_connected`;
+    const value = n[key] ?? eng[key];
+    return value === 1 ? "connected" : value === 0 ? "disconnected" : "waiting";
+  };
+  const value = (key, digits = 0) => n[key] == null ? null : fmt(n[key], digits);
+  const pack = eng.evo_pack_bytes == null ? null : fmt(eng.evo_pack_bytes / (1024 ** 3), 2);
+  const prefillPack = eng.evo_prefill_pack_bytes == null ? null : fmt(eng.evo_prefill_pack_bytes / (1024 ** 3), 2);
+  const sha = eng.evo_worker_sha256;
+  const stale = n.evo_time && Date.now() / 1000 - n.evo_time > 30;
+  return html`<section class=${`card${stale ? " is-stale" : ""}`} aria-label="Evo-X2 expert helper">
+    <div class="card__head"><span class="card__title">Evo-X2 expert helper</span>
+      <span class="card__sub">${eng.evo_peer_reachable ? "Peer reachable · " : ""}Decode ${state("decode")} · prefill ${state("prefill")}</span></div>
+    <div class="legend">
+      ${pack == null ? null : html`<span>${fmt(eng.evo_mapped_experts)} mapped experts · ${pack} GiB</span>`}
+      ${prefillPack == null ? null : html`<span>Prefill map ${fmt(eng.evo_prefill_mapped_experts)} experts · ${prefillPack} GiB</span>`}
+      <span title=${sha}>Worker ${sha ? `${sha.slice(0, 12)}${eng.evo_worker_check === "warn" ? " · check warning" : ""}` : "fingerprint unverified"}</span>
+    </div>
+    <div class="tiles">
+      <div class="tile"><span class="stat__label">Decode routed picks</span>
+        <${Num} v=${value("evo_decode_share", 1)} unit="%"/>
+        <${Spark} values=${h.evo_decode_share || []} tone="info"/></div>
+      <div class="tile" title="Successful frame elapsed time as observed by the lead, which can include overlap with local CPU work">
+        <span class="stat__label">Decode RTT p50 / p95</span>
+        <span class="num">${value("evo_rtt_p50_ms", 2) ?? "–"} / ${value("evo_rtt_p95_ms", 2) ?? "–"} ms</span>
+        <span class="tile__sub">Worker p50 ${value("evo_worker_p50_ms", 2) ?? "–"} ms</span></div>
+      <div class="tile"><span class="stat__label">Decode frames answered / sent</span>
+        <span class="num">${value("evo_decode_answered") ?? "–"} / ${value("evo_decode_sent") ?? "–"}</span>
+        <span class="tile__sub">${value("evo_decode_failed") ?? "–"} failed · ${value("evo_decode_timeouts") ?? "–"} timed out</span>
+        <span class="tile__sub">${value("evo_decode_losses") ?? "–"} losses · ${value("evo_decode_restores") ?? "–"} restores</span></div>
+      <div class="tile"><span class="stat__label">Prefill offloads succeeded / attempted</span>
+        <span class="num">${value("evo_prefill_ok") ?? "–"} / ${value("evo_prefill_jobs") ?? "–"}</span>
+        <span class="tile__sub">${value("evo_prefill_saved_gb", 2) ?? "–"} GB H2D saved · ${value("evo_prefill_join_ms", 0) ?? "–"} ms join wait</span>
+        <span class="tile__sub">${value("evo_prefill_timeouts") ?? "–"} timed out</span></div>
+    </div>
+  </section>`;
+}
+
 function Tiers({t, eng}) {
   const hy4 = !!(eng && eng.engine_kind === "hy4");
   // (Hy4-Flash: where its experts live is its start's placement (INFO experts / vram_slots) - shown from the start, before
@@ -648,6 +690,7 @@ export function MonitorPage() {
         <div class="mon__top"><${Throughput} m=${m}/><${RightNow} m=${m}/></div>
         <${ContextCard} m=${m}/>
         <${Tiers} t=${m.tiers} eng=${m.engine || {}}/>
+        <${EvoHelper} t=${m.tiers} eng=${m.engine || {}}/>
         <${GpuMap} m=${m}/>
         <${Hardware} m=${m} gpuEach=${gpuEach}/>
         <${Requests} m=${m}/>`
