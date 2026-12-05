@@ -66,6 +66,8 @@ public:
         return peer && *peer;
     }
 
+    void set_metrics(usb4::LinkMetrics& metrics) { worker_.set_metrics(metrics); }
+
     bool available(char mode = 'P') {
         const std::unique_lock lock(wire_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return false;

@@ -131,6 +131,8 @@ void exercise(Fault fault) {
     expect(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, pair) == 0, "socketpair");
     wire::Worker worker(pair[0]);
     wire::Socket peer(pair[1]);
+    wire::LinkMetrics metrics;
+    worker.set_metrics(metrics);
     if (fault == Fault::send_failure) peer.reset();
 
     const std::vector<wire::Pick> remote{{7, 0, 0, 0.5f}};
@@ -170,6 +172,10 @@ void exercise(Fault fault) {
     const auto result = wire::complete_decode(worker, 42, remote, rows, activation.data(), wire::dimension,
                                                all, local, compute, merge);
     expect(published == 7.0f, "CPU fallback must replace, not accumulate, the partial result");
+    expect(metrics.sent == (fault != Fault::send_failure), "count completed sends");
+    expect(metrics.answered == (fault == Fault::none), "count only validated replies");
+    expect(metrics.failed == (fault != Fault::none), "count each failed remote exchange once");
+    expect(metrics.timing_fields().empty() == (fault != Fault::none), "latency only for accepted frames");
     if (fault == Fault::none) {
         expect(result == wire::DecodeResult::remote && computed == std::vector<std::vector<int>>{local} && merges == 1 &&
                worker.available(), "successful request must merge once");
@@ -320,6 +326,8 @@ void exercise_flapping() {
         }
     });
     wire::Worker worker;
+    wire::LinkMetrics metrics;
+    worker.set_metrics(metrics);
     expect(worker.open_endpoint(endpoint, manifest, 20ms), "flapping initial connection");
     const std::vector<wire::Pick> remote{{0, 0, 0, .5f}};
     const std::vector<int> rows{0};
@@ -339,6 +347,8 @@ void exercise_flapping() {
                "handshake alone must not clear the exponential retry delay");
     }
     server.get();
+    expect(metrics.timeouts == 4 && metrics.restores == 3 && metrics.connected == 0,
+           "record each timeout and recovered connection");
 }
 }  // namespace
 

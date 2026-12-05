@@ -1133,6 +1133,10 @@ struct WinPlan {
 struct Model::Impl {
 
 #if defined(__linux__) && defined(MAYA_USE_HIP)
+    usb4::LinkMetrics evo_decode_link, evo_prefill_link;
+    bool evo_decode_configured = false, evo_prefill_configured = false;
+    std::atomic<uint64_t> evo_picks{0}, evo_routed{0};
+    std::atomic<uint64_t> evo_prefill_jobs{0}, evo_prefill_ok{0}, evo_saved_bytes{0}, evo_join_us{0};
     evo_prefill::Accelerator evo_prefill_accelerator;
 #endif
     Options o;
@@ -3810,6 +3814,13 @@ struct Model::Impl {
 
     // ---- loading
     bool load(const Options& opt, std::string& err) {
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        const char* peer = std::getenv("MAYA_DS4_USB4_PEER");
+        const char* map = std::getenv("MAYA_DS4_USB4_MAP");
+        evo_decode_configured = peer && *peer && map && *map;
+        evo_prefill_configured = evo_prefill::Accelerator::enabled();
+        if (evo_prefill_configured) evo_prefill_accelerator.set_metrics(evo_prefill_link);
+#endif
         o = opt;
         const int adaptive_max = o.adaptive_prefill
             ? prefill_loan::parse_max_rows(ds4_env("DS4_ADAPTIVE_PREFILL_MAX")) : 0;
@@ -16610,6 +16621,7 @@ struct Model::Impl {
         rtrace_open();
 #if defined(__linux__) && defined(MAYA_USE_HIP)
         usb4::Worker usb4_worker;
+        if (evo_decode_configured) usb4_worker.set_metrics(evo_decode_link);
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
         if (spin_diagnostics_on) usb4_worker.set_diagnostics(&lane_watch.tcp);
 #endif
@@ -16973,6 +16985,7 @@ struct Model::Impl {
                         if (status == usb4::DecodeResult::remote) {
                             ++usb4_answered;
                             usb4_picks += remote.size();
+                            if (evo_decode_configured) evo_picks.store(usb4_picks, std::memory_order_relaxed);
                         }
                         if (status == usb4::DecodeResult::retry) ++usb4_failed;
                     } else {
@@ -20096,6 +20109,14 @@ struct Model::Impl {
                         (long long)(trace_us()-merge_start_us));
                 }
                 const auto& admission=evo->work.admission;
+                if (mi == 0) {
+                    evo_prefill_jobs.fetch_add(1, std::memory_order_relaxed);
+                    evo_join_us.fetch_add(join_us, std::memory_order_relaxed);
+                    if (reply.ok) {
+                        evo_prefill_ok.fetch_add(1, std::memory_order_relaxed);
+                        evo_saved_bytes.fetch_add(L0.nm * admission.avoided_bytes_per_rank, std::memory_order_relaxed);
+                    }
+                }
                 if (mi == 0 || !reply.ok)
                     std::fprintf(stderr,
                         "EVO_PP rank=%d layer=%d pos=%lld rows=%d experts=%zu frames=%d success=%d saved_bytes=%llu service_us=%lld join_us=%lld\n",
@@ -22988,6 +23009,14 @@ struct Model::Impl {
     // (wp.nrow > 0: a multi step's rows, row t at wp.rpos[t] - decoded tokens, never a picture's)
     void plan_window(int64_t p0, int T, WinPlan& wp, bool decode = false) {
         wp.par = par;
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (decode && evo_decode_configured) {
+            uint64_t routed = 0;
+            for (int il = 0; il < g.nl; ++il)
+                if (!away(il)) routed += uint64_t(T) * L[il].k_exp;
+            evo_routed.fetch_add(routed, std::memory_order_relaxed);
+        }
+#endif
         // (a multi step's rows always on the async path, whatever their count: its verify windows reach 16 rows,
         //  and the host-routed path's sums for them were not its own decode's - the answers drifted from alone; DS4_ASYNC_T, now 16, covers one request's windows)
         wp.async = par || (!sync_decode && (T <= async_max_t || wp.nrow > 0));
@@ -24847,6 +24876,30 @@ struct Model::Impl {
         cudaSetDevice(cur);
     }
 
+    std::string evo_stat() const {
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (!evo_decode_configured && !evo_prefill_configured) return {};
+        std::string text;
+        if (evo_decode_configured) {
+            text += evo_decode_link.fields("evo_decode_") + evo_decode_link.timing_fields();
+            const auto picks = evo_picks.load(std::memory_order_relaxed);
+            const auto routed = evo_routed.load(std::memory_order_relaxed);
+            text += " evo_decode_picks=" + std::to_string(picks) + " evo_decode_routed=" + std::to_string(routed);
+            if (routed) text += " evo_decode_share=" + std::to_string(100. * picks / routed);
+        }
+        if (evo_prefill_configured) {
+            text += evo_prefill_link.fields("evo_prefill_");
+            text += " evo_prefill_jobs=" + std::to_string(evo_prefill_jobs.load(std::memory_order_relaxed));
+            text += " evo_prefill_ok=" + std::to_string(evo_prefill_ok.load(std::memory_order_relaxed));
+            text += " evo_prefill_saved_gb=" + std::to_string(evo_saved_bytes.load(std::memory_order_relaxed) / 1e9);
+            text += " evo_prefill_join_ms=" + std::to_string(evo_join_us.load(std::memory_order_relaxed) / 1000.);
+        }
+        return text;
+#else
+        return {};
+#endif
+    }
+
     std::vector<std::string> info_lines() const {
         std::vector<std::string> v;
         int nh = 0;
@@ -24865,6 +24918,29 @@ struct Model::Impl {
                           helper_id, helper_n, helper_bytes);
             v.push_back(b);
         }
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        if (evo_decode_configured || evo_prefill_configured) {
+            v.push_back("INFO evo_configured=1 evo_decode_configured=" + std::to_string(evo_decode_configured) +
+                        " evo_prefill_configured=" + std::to_string(evo_prefill_configured) + " evo_decode_connected=" +
+                        std::to_string(evo_decode_link.connected.load(std::memory_order_relaxed)) +
+                        " evo_prefill_connected=" +
+                        std::to_string(evo_prefill_link.connected.load(std::memory_order_relaxed)));
+            usb4::Manifest decode, prefill;
+            const char* dm = std::getenv("MAYA_DS4_USB4_MAP");
+            const char* pm = std::getenv("MAYA_DS4_EVO_PP_MAP");
+            const bool have_decode = evo_decode_configured && dm && decode.read(dm);
+            const bool have_prefill = evo_prefill_configured && pm && prefill.read(pm);
+            if (have_decode || have_prefill) {
+                const auto& primary = have_decode ? decode : prefill;
+                v.push_back("INFO evo_mapped_experts=" + std::to_string(primary.count) +
+                            " evo_pack_bytes=" + std::to_string(primary.count * usb4::expert_bytes) +
+                            " evo_pack_digest=" + primary.digest);
+                if (have_decode && have_prefill && decode.digest != prefill.digest)
+                    v.push_back("INFO evo_prefill_mapped_experts=" + std::to_string(prefill.count) +
+                                " evo_prefill_pack_bytes=" + std::to_string(prefill.count * usb4::expert_bytes));
+            }
+        }
+#endif
         bool helper_reported = false;
         // the Monitor's map of each GPU (serve/gpu_map.py, the GLM engine's VRAM lines): what each part holds on the
         // card, in bytes - the dense weights (the drafter's blocks apart), the KV caches, the window's buffers, the
@@ -25416,6 +25492,7 @@ void Model::save_profile() const { p_->save_profile(); }
 const Stats& Model::stats() const { return p_->st; }
 std::string Model::describe() const { return p_->describe(); }
 std::vector<std::string> Model::info_lines() const { return p_->info_lines(); }
+std::string Model::evo_stat() const { return p_->evo_stat(); }
 Model::Tiers Model::tiers() const {
     const Impl& m = *p_;
     Tiers t;

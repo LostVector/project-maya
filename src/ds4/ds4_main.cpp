@@ -1423,7 +1423,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double ex = (double) (s.experts - s_dec.experts), cx = (double) (s.cpu_experts - s_dec.cpu_experts),
                      sx = (double) (s.stream_experts - s_dec.stream_experts),
                      hx = (double) (s.helper_experts - s_dec.helper_experts);
-        std::string out = "STAT";
+        std::string out = "STAT" + m.evo_stat();
         char b[160];
         std::snprintf(b, sizeof b, " tok_s=%.2f ms_tok=%.2f vram_hit=%.4f cpu=%.3f ram=%.3f promo=%.3f engram_ms=%.3f",
                       ms > 0 ? 1000.0 * (double) produced / ms : 0.0, produced > 0 ? ms / (double) produced : 0.0,
@@ -1764,6 +1764,13 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
         const double t0 = P.t0;
         const size_t start = P.done;
         int64_t beat_at = -1;   // (the run's progress at the last beat)
+        double last_evo_stat_ms = -1000.;
+        const auto prefill_evo_stat = [&](double ms, bool final) {
+            if (!final && ms - last_evo_stat_ms < 1000.) return;
+            last_evo_stat_ms = ms;
+            const auto fields = m.evo_stat();
+            if (!fields.empty()) std::printf("STAT%s\n", fields.c_str());
+        };
         // (a run of chunks: each one through every layer)
         const std::function<void(int64_t)> progress = [&](int64_t d) {
             // (a beat only when it moved: the run calls this every 50 ms with what is done so far - a wedged chunk run
@@ -1775,6 +1782,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
             const double ms = now_ms() - t0;
             std::printf("PP%s %zu %zu %.1f %.1f %zu\n", tag.c_str(), P.done + (size_t) d, total, ms,
                         ms > 0 ? 1000.0 * (double) (P.done + (size_t) d - from) / ms : 0.0, from);
+            prefill_evo_stat(ms, false);
             std::fflush(stdout);
         };
         m.set_progress(progress);
@@ -1895,6 +1903,7 @@ int serve(maya::ds4::Model& m, const std::string& eos_list, bool spec, float con
                 const double ms = now_ms() - t0;
                 std::printf("PP%s %zu %zu %.1f %.1f %zu\n", tag.c_str(), P.done, total, ms,
                             ms > 0 ? 1000.0 * (double) (P.done - from) / ms : 0.0, from);
+                prefill_evo_stat(ms, P.done == total);
                 std::fflush(stdout);
                 P.next_pp = P.done + 64;
             }
