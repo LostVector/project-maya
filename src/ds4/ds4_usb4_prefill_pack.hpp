@@ -71,8 +71,8 @@ struct FinishTime {
 inline FinishTime predict_finish(const Work& work, int input_rows, int local_uploads,
                                  std::uint64_t shard_bytes, const Policy& policy) {
     const int tail = std::clamp(input_rows, 512, 1024) - 512;
-    const int frame_floor_us = 8437 - 1391 * tail / 512;
-    const int overlap_ceiling_us = 54037 + 18051 * tail / 512;
+    const int frame_floor_us = policy.frame_floor_us ? policy.frame_floor_us : 8437 - 1391 * tail / 512;
+    const int overlap_ceiling_us = policy.overlap_ceiling_us ? policy.overlap_ceiling_us : 54037 + 18051 * tail / 512;
     const int retained = local_uploads - int(work.admission.accepted.size());
     FinishTime time{policy.staging_us, std::min(overlap_ceiling_us,
         int(retained * double(shard_bytes) / policy.copy_bytes_per_us))};

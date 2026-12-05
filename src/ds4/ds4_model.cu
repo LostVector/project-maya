@@ -53,6 +53,7 @@
 
 #if defined(__linux__) && defined(MAYA_USE_HIP)
 #include "ds4_usb4_prefill_pack.hpp"
+#include "ds4_usb4_tp1.hpp"
 #endif
 #include "ds4_vision.cuh"
 #include "maya/kernels/cpu/exl3_cpu.hpp"
@@ -2750,6 +2751,15 @@ struct Model::Impl {
         const char* v = std::getenv("DS4_BORROW");
         return v != nullptr ? std::atoi(v) != 0 : devs.size() == 1 || auto_borrow;
     }
+    bool tp1_evo_prefill() const {
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        return usb4::tp1_enabled() && devs.size() == 1 && pk.gguf && evo_prefill::Accelerator::enabled() &&
+               g.dim == usb4::dimension && g.ff == usb4::feed_forward && g.lim == usb4::swiglu_limit &&
+               g.k_exp == usb4::picks_per_row && g.nl == usb4::layers && g.n_exp == usb4::experts;
+#else
+        return false;
+#endif
+    }
     bool auto_borrow = false;
     // DS4_TP_BORROW=1 (off by default): a tensor-parallel group's members lend the prompt path their experts' room too
     // (Chunk::tp_lend) - on the flow only (DS4_FLOW_TP=1), which streams the lent slots' experts, each member its part
@@ -5130,7 +5140,8 @@ struct Model::Impl {
                     }
                 const char* nr = std::getenv("DS4_READERS");
                 const int n_readers = std::max(1, nr != nullptr ? std::atoi(nr) : 8);
-                const bool flow_on = std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0;
+                const bool flow_on = !tp1_evo_prefill() &&
+                                     (std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0);
                 // (a tensor-parallel group's members on the flow only with DS4_FLOW_TP=1 for now: each reads the
                 // whole down of every expert it streams, 25 MB an expert for a pair, 18.8 alone - 3x V100, the
                 // 17-token prompt from the page cache: 2.5-2.7 s on the flow, 1.3-1.6 s in the group's windows)
@@ -5584,7 +5595,8 @@ struct Model::Impl {
     int chunk_default(int c0, bool auto_b = false) const {
         const auto env_on = [](const char* k) { return std::getenv(k) == nullptr || std::atoi(std::getenv(k)) != 0; };
         const bool tp_lend = tp_borrow_on();   // (DS4_TP_BORROW: a group's members lend their room as one GPU does)
-        if (!(pk.gguf || auto_b) || !file_experts || !(borrow_wanted() || auto_b || tp_lend) || !env_on("DS4_FLOW"))
+        if (tp1_evo_prefill() || !(pk.gguf || auto_b) || !file_experts ||
+            !(borrow_wanted() || auto_b || tp_lend) || !env_on("DS4_FLOW"))
             return c0;
         for (const Group& G : groups)
             if (G.mem.size() > 1 && !tp_lend) return c0;
@@ -5845,7 +5857,7 @@ struct Model::Impl {
         // a device whose trunk layers will all be on the flow (as in load(): a GGUF's in-place experts, each layer on
         // it alone) lends its buffers' room to its experts between prompts - on one GPU (DS4_BORROW=1: on more too,
         // =0: its own room, as before)
-        const bool borrow_on = file_experts && borrow_wanted() &&
+        const bool borrow_on = !tp1_evo_prefill() && file_experts && borrow_wanted() &&
                                (std::getenv("DS4_FLOW") == nullptr || std::atoi(std::getenv("DS4_FLOW")) != 0);
         const bool x3l = exl3_lend_on();   // (an EXL3 pack's tensor-parallel groups: a group's members all or none)
         // DS4_TP_BORROW=1: a device whose every trunk layer is a tensor-parallel group's member on the flow (the flow's
@@ -16877,8 +16889,10 @@ struct Model::Impl {
 #endif
                     usb4_worker.refresh();
                 }
+                const bool evo_tp1 = l.nm == 1 && devs.size() == 1 && usb4::tp1_enabled() &&
+                                     g.nl == usb4::layers && g.n_exp == usb4::experts;
                 if (usb4_worker.available() && (lane_route & kDecodeLaneRequest) &&
-                    !l.mtp && l.nm > 1 && !lane_par && l.lay.fmt == gg::kFmtMXFP4 &&
+                    !l.mtp && (l.nm > 1 || evo_tp1) && !lane_par && l.lay.fmt == gg::kFmtMXFP4 &&
                     g.dim == usb4::Worker::dimension && g.ff == usb4::Worker::feed_forward &&
                     g.lim == usb4::Worker::swiglu_limit && l.k_exp == usb4::Worker::picks_per_row &&
                     T <= usb4::Worker::max_rows &&
@@ -16887,13 +16901,22 @@ struct Model::Impl {
                     std::vector<usb4::Worker::Pick> remote;
                     std::vector<std::pair<int, int>> local;
                     std::vector<int> rows;
+                    std::vector<bool> tp1_remote;
+                    if (evo_tp1) {
+                        static const auto policy = usb4::Tp1DecodePolicy::environment();
+                        std::vector<usb4::Tp1DecodePick> costs;
+                        costs.reserve(picks.size());
+                        for (const auto& [expert, pick] : picks)
+                            costs.push_back({expert, usb4_worker.slot(li, expert), pick / kPicks});
+                        tp1_remote = usb4::balance_tp1(costs, policy);
+                    }
                     int distinct = 0, previous = -1;
                     std::array<int, usb4::Worker::max_rows> compact;
                     compact.fill(-1);
                     for (size_t i = 0; i < picks.size(); ++i) {
                         const auto& pick = picks[i];
                         const int slot = usb4_worker.slot(li, pick.first);
-                        if (slot < 0) {
+                        if (slot < 0 || (evo_tp1 && !tp1_remote[i])) {
                             local.push_back(pick);
                             continue;
                         }
@@ -16911,7 +16934,7 @@ struct Model::Impl {
                             r.w[row][original_pick]});
                     }
                     // A single remote expert is worthwhile only when CPU work remains to overlap.
-                    if (distinct >= 2 || (T == 1 && distinct == 1 && !local.empty())) {
+                    if (evo_tp1 ? !remote.empty() : distinct >= 2 || (T == 1 && distinct == 1 && !local.empty())) {
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
                         if (spin_diagnostics_on) {
                             auto& count = lane_route & kDecodeLaneRequest ? lane_watch.decode_tcp : lane_watch.prefill_tcp;
@@ -19831,7 +19854,8 @@ struct Model::Impl {
             return option && std::strcmp(option, "1") == 0;
         }();
         const bool evo_rows_eligible = evo_short_prefill ? T > 1 && T <= 1024 : T >= 2048;
-        if (evo_rows_eligible && evo_prefill::Accelerator::enabled() && L0.nm == 2 && !rhp && !xsum &&
+        const bool evo_tp1 = L0.nm == 1 && tp1_evo_prefill();
+        if (evo_rows_eligible && evo_prefill::Accelerator::enabled() && (L0.nm == 2 || evo_tp1) && !rhp && !xsum &&
             L0.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(L0.lay, 0) == gg::kTypeMXFP4 &&
             gg::expert_type(L0.lay, 1) == gg::kTypeMXFP4 && gg::expert_type(L0.lay, 2) == gg::kTypeMXFP4 &&
             g.dim == evo_prefill::dimension &&
@@ -19843,9 +19867,11 @@ struct Model::Impl {
                 ++batches;
                 if (q < S.cp) first = L0.pv_n + S.b[q].j0 + S.b[q].n;
             }
-            const bool safe = batches > P && c.C >= evo_prefill::layer_row_limit && cp_dma && gg::usb4_prefill_compatible();
+            const bool safe = batches > P && c.C >= evo_prefill::layer_row_limit &&
+                              (evo_tp1 || cp_dma) && gg::usb4_prefill_compatible();
             if (evo_cost_log && mi == 0) arrival_us=trace_us();
-            evo = evo_prefill_accelerator.arrive(evo_key, mi, safe ? first : -1);
+            evo = evo_tp1 ? evo_prefill::tp1_job(safe ? first : -1)
+                          : evo_prefill_accelerator.arrive(evo_key, mi, safe ? first : -1);
             if (evo_cost_log && mi == 0) both_ready_us=trace_us();
             if (!evo) {
                 err = "prefill ranks did not reach split routing rendezvous";
@@ -19853,20 +19879,21 @@ struct Model::Impl {
             }
             if (mi == 0) {
                 const auto& frontier = evo->first_cancellable;
-                if (frontier[0] >= 0 && frontier[1] >= 0 && evo_prefill_accelerator.available()) {
+                if (frontier[0] >= 0 && (evo_tp1 || frontier[1] >= 0) && evo_prefill_accelerator.available()) {
                     std::vector<evo_prefill::EligibleExpert> eligible;
                     int local_uploads = 0;
-                    const int first_cancellable = std::max(frontier[0], frontier[1]);
+                    const int first_cancellable = evo_tp1 ? frontier[0] : std::max(frontier[0], frontier[1]);
                     for (int v = first_cancellable; v < primary_vs; ++v) {
                         const int count = b[v+1] - b[v];
                         if (!count) continue;
                         ++local_uploads;
                         const int expert = L0.host_list[v - L0.pv_n];
                         const int slot = evo_prefill_accelerator.slot(L0.il, expert);
-                        if (slot >= 0 && mx_packed_expert(L0, expert, 0) && mx_packed_expert(L0, expert, 1))
+                        if (slot >= 0 && (evo_tp1 ||
+                            (mx_packed_expert(L0, expert, 0) && mx_packed_expert(L0, expert, 1))))
                             eligible.push_back({v, slot, count});
                     }
-                    const evo_prefill::Policy policy;
+                    const auto policy = evo_tp1 ? evo_prefill::tp1_prefill_policy() : evo_prefill::Policy{};
                     evo->work.admission = evo_prefill::admit(eligible, first_cancellable, local_uploads, unit(l), policy);
                     if (!evo->work.admission.accepted.empty()) {
                         if (evo_cost_log) admission_us=trace_us();
@@ -19874,7 +19901,7 @@ struct Model::Impl {
                         std::vector<float> coeffs(routes.size());
                         CK(cudaMemcpy(routes.data(), c.ridx, routes.size()*sizeof(int), cudaMemcpyDeviceToHost));
                         CK(cudaMemcpy(coeffs.data(), c.rw, coeffs.size()*sizeof(float), cudaMemcpyDeviceToHost));
-                        const bool cap = evo_short_prefill && balance_evo_prefill;
+                        const bool cap = evo_tp1 || (evo_short_prefill && balance_evo_prefill);
                         const size_t proposed = evo->work.admission.accepted.size();
                         evo_prefill::FinishTime finish;
                         const bool packed = cap
@@ -19994,15 +20021,40 @@ struct Model::Impl {
                 const auto join_us = std::chrono::duration_cast<std::chrono::microseconds>(
                     evo_prefill::usb_clock::now()-join_start).count();
                 const int64_t merge_start_us = evo_cost_log && mi == 0 ? trace_us() : 0;
-                if (reply.ok && mi == 0) {
+                const auto merge_evo = [&](const evo_prefill::Reply& completed) {
                     const auto& rows = evo->work.rows;
-                    CK(cudaMemcpyAsync(c.y, reply.values.data(), reply.values.size()*sizeof(float),
+                    CK(cudaMemcpyAsync(c.y, completed.values.data(), completed.values.size()*sizeof(float),
                                        cudaMemcpyHostToDevice, s));
                     evo_prefill::add_rows<<<dim3((D+255)/256,rows.count),256,0,s>>>(c.acc,c.y,rows);
                     CK(cudaGetLastError());
                     CK(cudaStreamSynchronize(s));
-                }
-                if (!reply.ok) {
+                    return true;
+                };
+                if (evo_tp1) {
+                    // All local copy waits are already queued on s. Reserve the first
+                    // staging and ring slot until this layer has replayed its skipped experts.
+                    const auto retry = [&](int v) {
+                        const int expert = L0.host_list[v - L0.pv_n];
+                        const uint8_t* stage = nullptr;
+                        if (stage_needed(L0, expert)) {
+                            CK(cudaStreamSynchronize(s));
+                            if (!stage_streamed(L0, 0, expert, c.stage)) {
+                                err = "reading a whole expert for Evo TP1 prefill fallback";
+                                return false;
+                            }
+                            stage = c.stage;
+                        }
+                        if (!copy_streamed(L0, 0, expert, stage, c.ring, s, err) ||
+                            !run_set(d, c, l, c.ring, v, c.ring_stride, c.bounds, b.data(), v, v + 1, T, err))
+                            return false;
+                        c.stream_bytes += double(unit(l));
+                        return true;
+                    };
+                    if (!evo_prefill::finish_tp1(evo->work, reply, merge_evo, retry)) return false;
+                    if (!reply.ok) CK(cudaStreamSynchronize(s));
+                } else if (reply.ok && mi == 0) {
+                    if (!merge_evo(reply)) return false;
+                } else if (!reply.ok) {
                     // Future copies are held while this layer owns the ring. Retry
                     // each skipped shard in the first slot, on the compute stream.
                     for (const auto& accepted : evo->work.admission.accepted) {
@@ -20036,7 +20088,7 @@ struct Model::Impl {
                 S.evo_skip = nullptr;
                 if (!copy_ahead(d,c,S,di,err)) return false;
             }
-            evo_prefill_accelerator.depart(evo_key,evo);
+            if (!evo_tp1) evo_prefill_accelerator.depart(evo_key, evo);
         }
 #endif
         // The helper computed full experts. Add their share on the lead only, before the TP reduction.
