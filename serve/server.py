@@ -1096,6 +1096,12 @@ def narrate_start(log_path: str, offset: int, args: list, done: threading.Event,
             print(f"[maya] still starting ({time.time() - t0:.0f} s) - please wait ...", flush=True)
 
 
+
+def _expert_server_env(env, key):
+    """MAYA_DS4_EXPERT_SERVER_<key>, or the MAYA_DS4_EVO_<key> name it had before the rename."""
+    return env.get("MAYA_DS4_EXPERT_SERVER_" + key) or env.get("MAYA_DS4_EVO_" + key)
+
+
 class StrataEngine:
     """The resident engine: `strata --serve` reads `GEN <max_new> <ids>` lines and streams `T <id>` lines, then
     `DONE ...`.  Requests are serialized by the service's FIFO, so one pipe is enough.
@@ -1135,8 +1141,8 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
-        self.evo_stat = None
-        self.evo_history = collections.deque(maxlen=120)
+        self.expert_server_stat = None
+        self.expert_server_history = collections.deque(maxlen=120)
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -1189,16 +1195,16 @@ class StrataEngine:
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
         env = env if env is not None else os.environ
-        if self.info.get("evo_configured") and env.get("MAYA_DS4_EVO_SSH") and env.get("MAYA_DS4_EVO_SERVICE"):
-            threading.Thread(target=self._evo_doctor, args=(exe, cwd, env, self.info), daemon=True).start()
+        if self.info.get("expert_server_configured") and _expert_server_env(env, "SSH") and _expert_server_env(env, "SERVICE"):
+            threading.Thread(target=self._expert_server_doctor, args=(exe, cwd, env, self.info), daemon=True).start()
 
     @staticmethod
-    def _evo_doctor(exe, cwd, env, info):
+    def _expert_server_doctor(exe, cwd, env, info):
         """Get the worker fingerprint through the doctor's read-only startup probe."""
-        args = [exe, "--doctor", "--json", "--evo-ssh", env["MAYA_DS4_EVO_SSH"],
-                "--evo-service", env["MAYA_DS4_EVO_SERVICE"]]
-        if env.get("MAYA_DS4_EVO_SHA256"):
-            args += ["--evo-sha256", env["MAYA_DS4_EVO_SHA256"]]
+        args = [exe, "--doctor", "--json", "--expert-server-ssh", _expert_server_env(env, "SSH"),
+                "--expert-server-service", _expert_server_env(env, "SERVICE")]
+        if _expert_server_env(env, "SHA256"):
+            args += ["--expert-server-sha256", _expert_server_env(env, "SHA256")]
         try:
             result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
             findings = json.loads(result.stdout)
@@ -1208,13 +1214,13 @@ class StrataEngine:
             if not isinstance(finding, dict):
                 continue
             check = finding.get("check")
-            if check == "evo-rtt" and finding.get("status") == "ok":
-                info["evo_peer_reachable"] = 1
-            if check == "evo-worker":
+            if check == "expert-server-rtt" and finding.get("status") == "ok":
+                info["expert_server_peer_reachable"] = 1
+            if check == "expert-server":
                 sha = re.search(r"SHA-256 ([0-9a-f]{64})\b", str(finding.get("finding", "")))
                 if sha:
-                    info["evo_worker_sha256"] = sha[1]
-                    info["evo_worker_check"] = finding.get("status")
+                    info["expert_server_worker_sha256"] = sha[1]
+                    info["expert_server_worker_check"] = finding.get("status")
 
     def _context_cost(self, offset: int):
         """What this start's context costs in VRAM, from the GLM engine's own start lines ("CUDA0 VRAM before the
@@ -1506,14 +1512,14 @@ class StrataEngine:
             except ValueError:
                 st[k] = v
         now = time.time()
-        evo = {k: st.pop(k) for k in tuple(st) if k.startswith("evo_")}
-        if evo:
-            evo = {k: v for k, v in evo.items() if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0}
-            evo["evo_time"] = now
-            self.evo_stat = evo
-            if not hasattr(self, "evo_history"):
-                self.evo_history = collections.deque(maxlen=120)
-            self.evo_history.append(evo)
+        expert_server = {k: st.pop(k) for k in tuple(st) if k.startswith("expert_server_")}
+        if expert_server:
+            expert_server = {k: v for k, v in expert_server.items() if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0}
+            expert_server["expert_server_time"] = now
+            self.expert_server_stat = expert_server
+            if not hasattr(self, "expert_server_history"):
+                self.expert_server_history = collections.deque(maxlen=120)
+            self.expert_server_history.append(expert_server)
             if not st:
                 return
         st["time"] = now
@@ -3000,19 +3006,19 @@ class RequestStat:
 
 
 def tier_metrics(engine):
-    """Combine decode and Evo's independently sampled tiers for the Monitor."""
+    """Combine decode and the expert server's independently sampled tiers for the Monitor."""
     stat = getattr(engine, "stat", None)
-    evo = getattr(engine, "evo_stat", None)
-    if not (stat or evo):
+    expert_server = getattr(engine, "expert_server_stat", None)
+    if not (stat or expert_server):
         return None
     samples = list(getattr(engine, "stat_history", ()) or ())
     fields = ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo", "cpu", "ram", "disk_mb", "engram_ms")
     history = {key: [sample.get(key) for sample in samples] for key in fields}
-    if evo:
-        samples = list(getattr(engine, "evo_history", ()) or ())
-        for key in {field for sample in samples for field in sample} - {"evo_time"}:
+    if expert_server:
+        samples = list(getattr(engine, "expert_server_history", ()) or ())
+        for key in {field for sample in samples for field in sample} - {"expert_server_time"}:
             history[key] = [sample.get(key) for sample in samples]
-    return {"now": {**(stat or {}), **(evo or {})}, "history": history}
+    return {"now": {**(stat or {}), **(expert_server or {})}, "history": history}
 
 
 class Service:

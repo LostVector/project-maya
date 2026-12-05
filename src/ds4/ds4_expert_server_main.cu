@@ -1,10 +1,10 @@
-#include "ds4_usb4_worker.hpp"
-#include "ds4_usb4_sessions.hpp"
+#include "ds4_expert_server_client.hpp"
+#include "ds4_expert_server_sessions.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_kernels.cuh"
 
-#include "ds4_usb4_exl3.hpp"
+#include "ds4_expert_server_exl3.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
 
 #include <memory>
@@ -13,7 +13,7 @@
 
 namespace {
 namespace gg = maya::ds4::gguf;
-namespace wire = maya::ds4::usb4;
+namespace wire = maya::ds4::expert_server;
 namespace x3 = maya::kernels::exl3;
 namespace cpu = maya::kernels::cpu;
 using namespace std::chrono_literals;
@@ -283,14 +283,14 @@ void accept_peers(std::stop_token stop, const wire::Socket& listener, const in6_
                 sessions.submit(std::move(peer));
         }
     } catch (const std::exception& err) {
-        std::fprintf(stderr, "maya-ds4-tcp-worker: accept: %s\n", err.what());
+        std::fprintf(stderr, "maya-expert-server: accept: %s\n", err.what());
     }
     sessions.stop();
 }
 
 wire::Socket make_listener(sockaddr_in6 target) {
-    // Binding a wildcard socket keeps the listener alive when the USB4
-    // netdevice disappears. Filter each accepted peer against its current scope.
+    // Binding a wildcard socket keeps the listener alive when the link's
+    // netdevice disappears (a USB4 cable unplugged, for example). Filter each accepted peer against its current scope.
     target.sin6_addr = in6addr_any;
     wire::Socket listener(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, IPPROTO_TCP));
     const int enabled = 1;
@@ -501,7 +501,7 @@ int main(int argc, char** argv) {
         serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port, exl3);
         return 0;
     } catch (const std::exception& error) {
-        std::fprintf(stderr, "maya-ds4-tcp-worker: %s\n", error.what());
+        std::fprintf(stderr, "maya-expert-server: %s\n", error.what());
         return 1;
     }
 }

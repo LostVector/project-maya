@@ -1512,7 +1512,7 @@ __global__ void __launch_bounds__(kThreads) mx_set_fp8_wmma_kernel(const SetK a)
 }
 
 #if defined(MAYA_USE_HIP)
-#include "ds4_usb4_prefill_fp8.cuh"
+#include "ds4_expert_server_prefill_fp8.cuh"
 #endif
 
 int fp8_wmma_mode() {
@@ -2426,7 +2426,7 @@ void set_down(const x3::SetArgs& sa, const uint16_t* h16, int ldh, float* y, int
 }
 
 #if defined(MAYA_USE_HIP)
-bool usb4_prefill_compatible() { return tc_ok() && fp8_wmma_mode() == 2; }
+bool expert_server_prefill_compatible() { return tc_ok() && fp8_wmma_mode() == 2; }
 
 void resident_prefill(const x3::SetArgs& sa, const float* x, const int* rows, uint16_t* hidden,
                       float* partial, cudaStream_t stream) {

@@ -1,7 +1,7 @@
 #pragma once
 
-#include "ds4_usb4_worker.hpp"
-#include "ds4_usb4_prefill_admission.hpp"
+#include "ds4_expert_server_client.hpp"
+#include "ds4_expert_server_prefill_admission.hpp"
 
 #include <array>
 #include <chrono>
@@ -13,13 +13,13 @@
 #include <mutex>
 #include <vector>
 
-namespace maya::ds4::evo_prefill {
+namespace maya::ds4::expert_server_prefill {
 
-using usb_clock = usb4::Clock;
+using usb_clock = expert_server::Clock;
 
 constexpr int layer_row_limit = 256;
-constexpr int frame_rows = usb4::Worker::max_rows;
-constexpr int dimension = usb4::Worker::dimension;
+constexpr int frame_rows = expert_server::Worker::max_rows;
+constexpr int dimension = expert_server::Worker::dimension;
 
 struct RowList {
     int count = 0;
@@ -27,7 +27,7 @@ struct RowList {
 };
 
 struct Frame {
-    std::vector<usb4::Worker::Pick> picks;
+    std::vector<expert_server::Worker::Pick> picks;
     std::vector<int> input_rows; // offsets in the packed activation array
 };
 
@@ -62,20 +62,20 @@ struct Job {
 class Accelerator {
 public:
     static bool enabled() {
-        const char* peer = std::getenv("MAYA_DS4_EVO_PP_PEER");
+        const char* peer = expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_PEER");
         return peer && *peer;
     }
 
-    void set_metrics(usb4::LinkMetrics& metrics) { worker_.set_metrics(metrics); }
+    void set_metrics(expert_server::LinkMetrics& metrics) { worker_.set_metrics(metrics); }
 
     bool available(char mode = 'P') {
         const std::unique_lock lock(wire_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return false;
         if (!attempted_) {
             attempted_ = true;
-            (void)worker_.open(std::getenv("MAYA_DS4_EVO_PP_PEER"),
-                               std::getenv("MAYA_DS4_EVO_PP_PORT"),
-                               std::getenv("MAYA_DS4_EVO_PP_MAP"), "MAYA_DS4_EVO_PP_TIMEOUT_US", mode);
+            (void)worker_.open(expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_PEER"),
+                               expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_PORT"),
+                               expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_MAP"), "MAYA_DS4_EXPERT_SERVER_PP_TIMEOUT_US", mode);
         } else {
             worker_.refresh();
         }
@@ -140,10 +140,10 @@ private:
     std::mutex mutex_;
     std::condition_variable ready_;
     std::mutex wire_mutex_;
-    usb4::Worker worker_;
+    expert_server::Worker worker_;
     bool attempted_ = false;
     uint32_t sequence_ = 0;
     std::map<uint64_t,std::shared_ptr<Job>> pending_;
 };
 
-}  // namespace maya::ds4::evo_prefill
+}  // namespace maya::ds4::expert_server_prefill

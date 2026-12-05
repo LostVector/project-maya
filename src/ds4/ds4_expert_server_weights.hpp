@@ -1,7 +1,7 @@
 // Read and verify the ordered resident expert payload before the worker listens.
 #pragma once
 
-#include "ds4_usb4_worker.hpp"
+#include "ds4_expert_server_client.hpp"
 
 #include <openssl/evp.h>
 
@@ -9,7 +9,7 @@
 #include <stdexcept>
 #include <span>
 
-namespace maya::ds4::usb4 {
+namespace maya::ds4::expert_server {
 
 struct WeightSegment {
     std::string path;
@@ -100,4 +100,4 @@ void load_weight_segments(const std::vector<WeightSegment>& segments, const Mani
         throw std::runtime_error("weights do not match the manifest digest");
 }
 
-}  // namespace maya::ds4::usb4
+}  // namespace maya::ds4::expert_server

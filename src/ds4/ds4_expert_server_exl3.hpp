@@ -1,12 +1,12 @@
 // Read selected whole experts from DS4's ordinary native safetensors index.
 #pragma once
 
-#include "ds4_usb4_weights.hpp"
+#include "ds4_expert_server_weights.hpp"
 
 #include <filesystem>
 #include <unordered_map>
 
-namespace maya::ds4::usb4 {
+namespace maya::ds4::expert_server {
 
 struct ExpertId {
     int layer;
@@ -207,4 +207,4 @@ private:
     std::unordered_map<int, Shard> files_;
 };
 
-}  // namespace maya::ds4::usb4
+}  // namespace maya::ds4::expert_server

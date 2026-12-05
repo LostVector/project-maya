@@ -21,7 +21,7 @@ class DoctorTests(unittest.TestCase):
         self.options = Namespace(pid=None, buffer_gb=10, mmap_experts="off", read_only_files=False,
                                  observe_pcie=False, startup=False, backend="hip",
                                  repository=None, expected_extra_gib=2,
-                                 evo_interface="eth1", evo_ssh=None, evo_service=None, evo_sha256=None)
+                                 expert_server_interface="eth1", expert_server_ssh=None, expert_server_service=None, expert_server_sha256=None)
         self.env = {"MAYA_DS4_ARENA_MLOCK":"1", "DS4_WARM_CAP_GB":"200", "HSA_USE_SVM":"0"}
         self.put("/proc/meminfo", "MemAvailable: 270000000 kB\nSwapTotal: 8388608 kB\n")
         self.put("/proc/self/limits", "Max locked memory       unlimited            unlimited            bytes")
@@ -117,12 +117,12 @@ class DoctorTests(unittest.TestCase):
         self.assertIn(str(checker), check.fix)
         self.assertIn("--expected-extra-gib 2",check.fix)
 
-    def test_evo_ssh_fingerprint_rtt_and_ports(self):
+    def test_expert_server_ssh_fingerprint_rtt_and_ports(self):
         sha="a"*64
-        self.env.update(MAYA_DS4_USB4_PEER="fe80::1",MAYA_DS4_EVO_PP_PEER="fe80::1")
-        self.options.evo_ssh="evo"
-        self.options.evo_service="worker.service"
-        self.options.evo_sha256=sha
+        self.env.update(MAYA_DS4_EXPERT_SERVER_PEER="fe80::1",MAYA_DS4_EXPERT_SERVER_PP_PEER="fe80::1")
+        self.options.expert_server_ssh="expert_server"
+        self.options.expert_server_service="worker.service"
+        self.options.expert_server_sha256=sha
 
         def run(args,**_):
             if args[0]=="ping":
@@ -134,16 +134,27 @@ class DoctorTests(unittest.TestCase):
                                               "LISTEN 0 8 [::]:45821 [::]:*\n","")
         self.host.run=run
         matches=self.findings()
-        self.assertEqual(matches["evo-worker"].status,"ok")
-        self.assertIn("0.2 ms",matches["evo-rtt"].finding)
-        self.options.evo_sha256="b"*64
-        self.assertEqual(self.findings()["evo-worker"].status,"warn")
+        self.assertEqual(matches["expert-server"].status,"ok")
+        self.assertIn("0.2 ms",matches["expert-server-rtt"].finding)
+        self.options.expert_server_sha256="b"*64
+        self.assertEqual(self.findings()["expert-server"].status,"warn")
 
-    def test_evo_unreachable_retains_read_only_fix(self):
-        self.env["MAYA_DS4_USB4_PEER"]="192.0.2.42"
+    def test_expert_server_unreachable_retains_read_only_fix(self):
+        self.env["MAYA_DS4_EXPERT_SERVER_PEER"]="192.0.2.42"
         self.host.run=lambda args,**_:subprocess.CompletedProcess(args,1,"","")
-        self.assertEqual(self.findings()["evo-rtt"].status,"warn")
-        self.assertIn("ping",self.findings()["evo-rtt"].fix)
+        self.assertEqual(self.findings()["expert-server-rtt"].status,"warn")
+        self.assertIn("ping",self.findings()["expert-server-rtt"].fix)
+
+    def test_expert_server_names_before_the_rename(self):
+        self.assertEqual(doctor.expert_server_assignment({"MAYA_DS4_USB4_PEER":"fe80::1"},"PEER"),"fe80::1")
+        self.assertEqual(doctor.expert_server_assignment({"DS4_EVO_PP_PORT":"45821"},"PP_PORT"),"45821")
+        self.assertEqual(doctor.expert_server_assignment({"MAYA_DS4_EXPERT_SERVER_PEER":"fe80::2",
+                                                          "MAYA_DS4_USB4_PEER":"fe80::1"},"PEER"),"fe80::2")
+        self.assertIsNone(doctor.expert_server_assignment({"MAYA_DS4_USB4_PP_PEER":"fe80::1"},"PP_PEER"))
+        err=io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit):
+            doctor.main(["--evo-sha256","not-a-hash"])
+        self.assertIn("--expert-server-sha256 must be a SHA-256 hash",err.getvalue())
 
     def test_amdgpu_build_disambiguation(self):
         self.put("/sys/module/amdgpu/srcversion",doctor.DRIVER_V3)
@@ -164,7 +175,7 @@ class DoctorTests(unittest.TestCase):
         self.put("/proc/sys/vm/compact_unevictable_allowed","1")
         self.put("/proc/self/limits","Max locked memory 8388608 unlimited bytes")
         self.options.startup=True
-        self.env["MAYA_DS4_USB4_PEER"]="192.0.2.42"
+        self.env["MAYA_DS4_EXPERT_SERVER_PEER"]="192.0.2.42"
         self.host.run=lambda *_a,**_k: self.fail("Startup must not probe the network")
         out=io.StringIO()
         with patch.object(doctor,"Host",return_value=self.host), patch.dict("os.environ",self.env,clear=True), \

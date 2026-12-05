@@ -30,9 +30,10 @@
 #include <utility>
 #include <vector>
 
-#include "ds4_usb4_metrics.hpp"
+#include "ds4_expert_server_env.hpp"
+#include "ds4_expert_server_metrics.hpp"
 
-namespace maya::ds4::usb4 {
+namespace maya::ds4::expert_server {
 static_assert(std::endian::native == std::endian::little);
 using Clock = std::chrono::steady_clock;
 
@@ -185,10 +186,10 @@ struct WorkerDiagnostics {
 
 class Worker {
 public:
-    using Pick = usb4::Pick;
-    static constexpr int dimension = usb4::dimension, feed_forward = usb4::feed_forward;
-    static constexpr int max_rows = usb4::max_rows, picks_per_row = usb4::picks_per_row;
-    static constexpr float swiglu_limit = usb4::swiglu_limit;
+    using Pick = expert_server::Pick;
+    static constexpr int dimension = expert_server::dimension, feed_forward = expert_server::feed_forward;
+    static constexpr int max_rows = expert_server::max_rows, picks_per_row = expert_server::picks_per_row;
+    static constexpr float swiglu_limit = expert_server::swiglu_limit;
 
     Worker() = default;
     void set_metrics(LinkMetrics& metrics) { metrics_ = &metrics; }
@@ -199,12 +200,12 @@ public:
     explicit Worker(int fd, char mode = 'K') : socket_(fd), mode_(mode) {}
 
     bool open(const char* peer, const char* port, const char* map,
-              const char* timeout_option = "MAYA_DS4_USB4_TIMEOUT_US", char mode = 'K') {
+              const char* timeout_option = "MAYA_DS4_EXPERT_SERVER_TIMEOUT_US", char mode = 'K') {
         sockaddr_in6 target{};
         Manifest manifest;
         if (!peer || !port || !map || !address(target, peer, port) || !manifest.read(map)) return false;
         long timeout = is_prefill(mode) ? 24000 : 12000;
-        if (const char* configured = std::getenv(timeout_option)) {
+        if (const char* configured = env(timeout_option)) {
             char* tail = nullptr;
             timeout = std::strtol(configured, &tail, 10);
             if (tail == configured || *tail || timeout < 100 || timeout > 100000) return false;
@@ -237,7 +238,7 @@ public:
             if (reconnect_.wait_for(0ms) != std::future_status::ready) return;
             socket_ = reconnect_.get();
             if (available()) {
-                std::fprintf(stderr, "ds4: USB4 %s connection restored (restores=%llu losses=%llu)\n", phase(),
+                std::fprintf(stderr, "ds4: expert server %s connection restored (restores=%llu losses=%llu)\n", phase(),
                              static_cast<unsigned long long>(++restores_),
                              static_cast<unsigned long long>(losses_));
                 if (metrics_) {
@@ -393,7 +394,7 @@ private:
     }
 
     bool fail(const char* stage, bool timed_out = false) {
-        std::fprintf(stderr, "ds4: USB4 %s fallback seq=%u rows=%u stage=%s losses=%llu restores=%llu\n",
+        std::fprintf(stderr, "ds4: expert server %s fallback seq=%u rows=%u stage=%s losses=%llu restores=%llu\n",
                      phase(), sequence_, rows_, stage, static_cast<unsigned long long>(++losses_),
                      static_cast<unsigned long long>(restores_));
         if (metrics_) {
@@ -454,5 +455,5 @@ DecodeResult complete_decode(Worker& worker, uint32_t seq, const std::vector<Pic
     merge(result);
     return DecodeResult::remote;
 }
-}  // namespace maya::ds4::usb4
+}  // namespace maya::ds4::expert_server
 #endif
