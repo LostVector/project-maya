@@ -1135,6 +1135,8 @@ class StrataEngine:
         self._tls = threading.local()                   # the request this thread is generating (pause())
         self.last = {}
         self.info = {}                   # INFO key=value facts (engine 0.1.8+): kv, expert slots, ... (Monitor tab)
+        self.evo_stat = None
+        self.evo_history = collections.deque(maxlen=120)
         self.vram = []                   # VRAM lines: what each part holds on its GPU (the Monitor's GPU map)
         self.prefill_tok_s_mean = None
         self.progress = None             # (read, total, reuse, ms) prompt progress while a prompt is read, from PP lines
@@ -1186,6 +1188,33 @@ class StrataEngine:
         # the engine's stdout on a thread, so a request can wait with a timeout (heartbeats, cancel checks)
         self.lines: queue.Queue = queue.Queue()
         threading.Thread(target=self._pump, args=(self.proc, self.lines), daemon=True).start()
+        env = env if env is not None else os.environ
+        if self.info.get("evo_configured") and env.get("MAYA_DS4_EVO_SSH") and env.get("MAYA_DS4_EVO_SERVICE"):
+            threading.Thread(target=self._evo_doctor, args=(exe, cwd, env, self.info), daemon=True).start()
+
+    @staticmethod
+    def _evo_doctor(exe, cwd, env, info):
+        """Get the worker fingerprint through the doctor's read-only startup probe."""
+        args = [exe, "--doctor", "--json", "--evo-ssh", env["MAYA_DS4_EVO_SSH"],
+                "--evo-service", env["MAYA_DS4_EVO_SERVICE"]]
+        if env.get("MAYA_DS4_EVO_SHA256"):
+            args += ["--evo-sha256", env["MAYA_DS4_EVO_SHA256"]]
+        try:
+            result = subprocess.run(args, cwd=cwd, env=env, capture_output=True, text=True, timeout=20)
+            findings = json.loads(result.stdout)
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return
+        for finding in findings if isinstance(findings, list) else ():
+            if not isinstance(finding, dict):
+                continue
+            check = finding.get("check")
+            if check == "evo-rtt" and finding.get("status") == "ok":
+                info["evo_peer_reachable"] = 1
+            if check == "evo-worker":
+                sha = re.search(r"SHA-256 ([0-9a-f]{64})\b", str(finding.get("finding", "")))
+                if sha:
+                    info["evo_worker_sha256"] = sha[1]
+                    info["evo_worker_check"] = finding.get("status")
 
     def _context_cost(self, offset: int):
         """What this start's context costs in VRAM, from the GLM engine's own start lines ("CUDA0 VRAM before the
@@ -1476,7 +1505,18 @@ class StrataEngine:
                 st[k] = float(v)
             except ValueError:
                 st[k] = v
-        st["time"] = time.time()
+        now = time.time()
+        evo = {k: st.pop(k) for k in tuple(st) if k.startswith("evo_")}
+        if evo:
+            evo = {k: v for k, v in evo.items() if isinstance(v, (int, float)) and math.isfinite(v) and v >= 0}
+            evo["evo_time"] = now
+            self.evo_stat = evo
+            if not hasattr(self, "evo_history"):
+                self.evo_history = collections.deque(maxlen=120)
+            self.evo_history.append(evo)
+            if not st:
+                return
+        st["time"] = now
         self.stat = st
         hist = getattr(self, "stat_history", None)
         if hist is None:
@@ -2959,6 +2999,22 @@ class RequestStat:
         return (n1 - start[1] + 1) / max(RATE_MIN_SPAN_S, now - start[0])
 
 
+def tier_metrics(engine):
+    """Combine decode and Evo's independently sampled tiers for the Monitor."""
+    stat = getattr(engine, "stat", None)
+    evo = getattr(engine, "evo_stat", None)
+    if not (stat or evo):
+        return None
+    samples = list(getattr(engine, "stat_history", ()) or ())
+    fields = ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo", "cpu", "ram", "disk_mb", "engram_ms")
+    history = {key: [sample.get(key) for sample in samples] for key in fields}
+    if evo:
+        samples = list(getattr(engine, "evo_history", ()) or ())
+        for key in {field for sample in samples for field in sample} - {"evo_time"}:
+            history[key] = [sample.get(key) for sample in samples]
+    return {"now": {**(stat or {}), **(evo or {})}, "history": history}
+
+
 class Service:
     def __init__(self, engine: Engine, tokenizer, template: ChatTemplate, model_name: str = "qwen3.8-flash-next",
                  vision: Vision | None = None, sampling_defaults: dict | None = None,
@@ -3950,13 +4006,7 @@ class Service:
             reload = dict(self.reload) if self.reload else None
         tel = self.telemetry.snapshot() if getattr(self, "telemetry", None) else {"now": {}, "history": {}, "static": {}}
         # the GLM engine's expert tiers (STAT lines): the latest reading and the recent series for the sparklines
-        tiers = None
-        stat = getattr(self.engine, "stat", None)
-        if stat:
-            sh = list(getattr(self.engine, "stat_history", []) or [])
-            tiers = {"now": stat, "history": {k: [s.get(k) for s in sh] for k in
-                                              ("tok_s", "ms_tok", "vram_hit", "ram_fetch", "disk", "promo",
-                                               "cpu", "ram", "disk_mb", "engram_ms")}}   # (the last four: DeepSeek's)
+        tiers = tier_metrics(self.engine)
         hw = dict(tel["now"])
         cards = hw.pop("vram", None)                      # (each card's processes: for the GPU map only)
         return {"engine": engine, "live": live, "tiers": tiers, "gpu_map": self._gpu_map(cards),

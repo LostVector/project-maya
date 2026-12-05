@@ -3082,6 +3082,55 @@ class MalformedToolCallAnswers(unittest.TestCase):
         self.assertEqual([c["function"]["name"] for c in msg.get("tool_calls") or []], ["write"])
 
 
+class EvoMetrics(unittest.TestCase):
+    def test_independent_evo_samples_extend_expert_tiers(self):
+        from serve.server import tier_metrics
+
+        eng = StrataEngine.__new__(StrataEngine)
+        self.assertIsNone(tier_metrics(eng))
+        eng._parse_stat("STAT tok_s=12 vram_used=20")
+        self.assertNotIn("evo_decode_sent", tier_metrics(eng)["now"])
+        eng._parse_stat("STAT tok_s=24 vram_used=20 evo_decode_sent=10 evo_decode_answered=9"
+                        " evo_decode_share=31.5 evo_decode_connected=1")
+        regular_timestamp = eng.stat["time"]
+        eng._parse_stat("STAT evo_decode_sent=10 evo_decode_answered=9 evo_decode_connected=0"
+                        " evo_decode_share=31.5 evo_prefill_jobs=6 evo_prefill_timeouts=1"
+                        " evo_prefill_saved_gb=3.75 evo_rtt_p50_ms=nan")
+        tiers = tier_metrics(eng)
+        self.assertEqual(tiers["now"]["tok_s"], 24)
+        self.assertEqual(tiers["now"]["time"], regular_timestamp)
+        self.assertEqual(tiers["now"]["evo_decode_connected"], 0)
+        self.assertEqual(tiers["now"]["evo_prefill_saved_gb"], 3.75)
+        self.assertEqual(tiers["history"]["evo_prefill_jobs"], [None, 6])
+        self.assertNotIn("evo_rtt_p50_ms", tiers["now"])
+
+    def test_prefill_before_first_decode_sample(self):
+        from serve.server import tier_metrics
+
+        eng = StrataEngine.__new__(StrataEngine)
+        eng._parse_stat("STAT evo_prefill_connected=-1 evo_prefill_jobs=2 evo_prefill_ok=1")
+        tiers = tier_metrics(eng)
+        self.assertNotIn("time", tiers["now"])
+        self.assertNotIn("evo_prefill_connected", tiers["now"])
+        self.assertEqual(tiers["history"]["evo_prefill_ok"], [1])
+
+    def test_doctor_fingerprint_is_the_observed_sha(self):
+        from unittest.mock import patch
+        from types import SimpleNamespace
+
+        env = {"MAYA_DS4_EVO_SSH": "evo-test", "MAYA_DS4_EVO_SERVICE": "worker.service"}
+        info = {}
+        output = json.dumps([
+            {"check": "evo-rtt", "status": "ok"},
+            {"check": "evo-worker", "status": "warn", "finding": "worker: SHA-256 " + "a" * 64}
+        ])
+        with patch("serve.server.subprocess.run", return_value=SimpleNamespace(stdout=output)) as run:
+            StrataEngine._evo_doctor("fake-engine", None, env, info)
+            self.assertIn("--doctor", run.call_args.args[0])
+        self.assertEqual(info, {"evo_peer_reachable": 1, "evo_worker_sha256": "a" * 64,
+                                "evo_worker_check": "warn"})
+
+
 @unittest.skipUnless(os.name == "posix", "the fake engine uses a script with a shebang")
 class StatsAfterConsumerStops(unittest.TestCase):
     """An EOS/budget/cancel closes the token consumer before final STAT and DONE are read."""

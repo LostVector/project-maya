@@ -30,6 +30,8 @@
 #include <utility>
 #include <vector>
 
+#include "ds4_usb4_metrics.hpp"
+
 namespace maya::ds4::usb4 {
 static_assert(std::endian::native == std::endian::little);
 using Clock = std::chrono::steady_clock;
@@ -111,30 +113,34 @@ public:
         if (fd_ >= 0) close(fd_);
         fd_ = fd;
     }
-    bool ready(short flags, Clock::time_point deadline) const {
+    bool ready(short flags, Clock::time_point deadline, bool* timed_out = nullptr) const {
         for (;;) {
             timespec remaining{};
             if (deadline != Clock::time_point::max()) {
                 const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(deadline - Clock::now()).count();
-                if (ns <= 0) return false;
+                if (ns <= 0) {
+                    if (timed_out) *timed_out = true;
+                    return false;
+                }
                 remaining = {time_t(ns / 1000000000), long(ns % 1000000000)};
             }
             pollfd endpoint{fd_, flags, 0};
             const int found = ppoll(&endpoint, 1,
                                     deadline == Clock::time_point::max() ? nullptr : &remaining, nullptr);
             if (found > 0) return (endpoint.revents & flags) != 0;
+            if (found == 0 && timed_out) *timed_out = true;
             if (found == 0 || errno != EINTR) return false;
         }
     }
-    bool read(void* data, size_t bytes, Clock::time_point deadline) const {
-        return transfer(static_cast<char*>(data), bytes, false, deadline);
+    bool read(void* data, size_t bytes, Clock::time_point deadline, bool* timed_out = nullptr) const {
+        return transfer(static_cast<char*>(data), bytes, false, deadline, timed_out);
     }
-    bool write(const void* data, size_t bytes, Clock::time_point deadline) const {
-        return transfer(const_cast<char*>(static_cast<const char*>(data)), bytes, true, deadline);
+    bool write(const void* data, size_t bytes, Clock::time_point deadline, bool* timed_out = nullptr) const {
+        return transfer(const_cast<char*>(static_cast<const char*>(data)), bytes, true, deadline, timed_out);
     }
 
 private:
-    bool transfer(char* data, size_t size, bool send_data, Clock::time_point deadline) const {
+    bool transfer(char* data, size_t size, bool send_data, Clock::time_point deadline, bool* timed_out) const {
         while (size) {
             // A buffered answer can be consumed immediately even after local work ran past the wait deadline.
             const ssize_t done = send_data ? send(fd_, data, size, MSG_DONTWAIT | MSG_NOSIGNAL)
@@ -144,10 +150,14 @@ private:
                 size -= size_t(done);
                 continue;
             }
-            if (done == 0 || Clock::now() >= deadline) return false;
+            if (done == 0) return false;
+            if (Clock::now() >= deadline) {
+                if (timed_out) *timed_out = true;
+                return false;
+            }
             if (errno == EINTR) continue;
             if ((errno != EAGAIN && errno != EWOULDBLOCK) ||
-                !ready(send_data ? POLLOUT : POLLIN, deadline)) return false;
+                !ready(send_data ? POLLOUT : POLLIN, deadline, timed_out)) return false;
         }
         return true;
     }
@@ -179,6 +189,7 @@ public:
     static constexpr float swiglu_limit = usb4::swiglu_limit;
 
     Worker() = default;
+    void set_metrics(LinkMetrics& metrics) { metrics_ = &metrics; }
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
     void set_diagnostics(WorkerDiagnostics* diagnostics) { diagnostics_ = diagnostics; }
 #endif
@@ -209,6 +220,7 @@ public:
         observe("startup-handshake");
         if (link_ready()) socket_ = connect_stream(target_, manifest_.digest, mode_);
         if (!available()) schedule_retry();
+        if (metrics_) metrics_->connected.store(available(), std::memory_order_relaxed);
         observe(available() ? "idle" : "backoff");
         return available();
     }
@@ -226,6 +238,10 @@ public:
                 std::fprintf(stderr, "ds4: USB4 %s connection restored (restores=%llu losses=%llu)\n", phase(),
                              static_cast<unsigned long long>(++restores_),
                              static_cast<unsigned long long>(losses_));
+                if (metrics_) {
+                    metrics_->connected.store(1, std::memory_order_relaxed);
+                    metrics_->restores.store(restores_, std::memory_order_relaxed);
+                }
             } else {
                 schedule_retry();
             }
@@ -270,7 +286,9 @@ public:
         const auto send_deadline = mode_ == 'P' ? deadline_ :
             std::min(deadline_, Clock::now() + std::chrono::microseconds(250));
         observe("send");
-        if (!socket_.write(frame_.data(), frame_.size(), send_deadline)) return fail("send");
+        bool timed_out = false;
+        if (!socket_.write(frame_.data(), frame_.size(), send_deadline, &timed_out)) return fail("send", timed_out);
+        if (metrics_) metrics_->sent.fetch_add(1, std::memory_order_relaxed);
         pending_ = true;
         observe("await-reply");
         return true;
@@ -279,16 +297,22 @@ public:
     bool finish(std::vector<float>& result) {
         if (!available() || !pending_) return false;
         Reply reply{};
+        bool timed_out = false;
         observe("read-header");
-        if (!socket_.read(&reply, sizeof(reply), deadline_)) return fail("header");
+        if (!socket_.read(&reply, sizeof(reply), deadline_, &timed_out)) return fail("header", timed_out);
         if (reply.sequence != sequence_ || reply.rows != rows_) return fail("reply identity");
         result.resize(size_t(rows_) * dimension);
         observe("read-payload");
-        if (!socket_.read(result.data(), result.size() * sizeof(float), deadline_))
-            return fail("payload");
+        if (!socket_.read(result.data(), result.size() * sizeof(float), deadline_, &timed_out))
+            return fail("payload", timed_out);
         if (!std::all_of(result.begin(), result.end(), [](float v) { return std::isfinite(v); }))
             return fail("non-finite reply");
         pending_ = false;
+        if (metrics_) {
+            const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
+                Clock::now() - (deadline_ - timeout_)).count();
+            metrics_->reply(elapsed, reply.worker_ns);
+        }
         if (good_replies_ < replies_to_reset && ++good_replies_ == replies_to_reset)
             backoff_ = initial_backoff;
         observe("idle");
@@ -366,10 +390,16 @@ private:
 #endif
     }
 
-    bool fail(const char* stage) {
+    bool fail(const char* stage, bool timed_out = false) {
         std::fprintf(stderr, "ds4: USB4 %s fallback seq=%u rows=%u stage=%s losses=%llu restores=%llu\n",
                      phase(), sequence_, rows_, stage, static_cast<unsigned long long>(++losses_),
                      static_cast<unsigned long long>(restores_));
+        if (metrics_) {
+            metrics_->connected.store(0, std::memory_order_relaxed);
+            metrics_->losses.store(losses_, std::memory_order_relaxed);
+            metrics_->failed.fetch_add(1, std::memory_order_relaxed);
+            if (timed_out) metrics_->timeouts.fetch_add(1, std::memory_order_relaxed);
+        }
         socket_.reset();
         pending_ = false;
         good_replies_ = 0;
@@ -382,6 +412,7 @@ private:
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
     WorkerDiagnostics* diagnostics_ = nullptr;
 #endif
+    LinkMetrics* metrics_ = nullptr;
     Socket socket_;
     Manifest manifest_;
     sockaddr_in6 target_{};
