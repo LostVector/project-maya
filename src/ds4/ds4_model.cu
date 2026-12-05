@@ -2751,9 +2751,18 @@ struct Model::Impl {
         const char* v = std::getenv("DS4_BORROW");
         return v != nullptr ? std::atoi(v) != 0 : devs.size() == 1 || auto_borrow;
     }
+    bool exl3_evo_tp1() const {
+#if defined(__linux__) && defined(MAYA_USE_HIP)
+        const char* option = std::getenv("MAYA_DS4_EVO_EXL3");
+        return !pk.gguf && devs.size() == 1 && usb4::tp1_enabled() && option && std::strcmp(option, "1") == 0;
+#else
+        return false;
+#endif
+    }
     bool tp1_evo_prefill() const {
 #if defined(__linux__) && defined(MAYA_USE_HIP)
-        return usb4::tp1_enabled() && devs.size() == 1 && pk.gguf && evo_prefill::Accelerator::enabled() &&
+        return usb4::tp1_enabled() && devs.size() == 1 && (pk.gguf || (file_experts && exl3_evo_tp1())) &&
+               evo_prefill::Accelerator::enabled() &&
                g.dim == usb4::dimension && g.ff == usb4::feed_forward && g.lim == usb4::swiglu_limit &&
                g.k_exp == usb4::picks_per_row && g.nl == usb4::layers && g.n_exp == usb4::experts;
 #else
@@ -16605,8 +16614,10 @@ struct Model::Impl {
         if (spin_diagnostics_on) usb4_worker.set_diagnostics(&lane_watch.tcp);
 #endif
         const char* usb4_map = std::getenv("MAYA_DS4_USB4_MAP");
-        const bool usb4_ready = usb4_worker.open(std::getenv("MAYA_DS4_USB4_PEER"),
-            std::getenv("MAYA_DS4_USB4_PORT"), usb4_map);
+        const bool exl3_remote = exl3_evo_tp1();
+        const bool usb4_ready = (pk.gguf || exl3_remote) &&
+            usb4_worker.open(std::getenv("MAYA_DS4_USB4_PEER"), std::getenv("MAYA_DS4_USB4_PORT"), usb4_map,
+                             "MAYA_DS4_USB4_TIMEOUT_US", exl3_remote ? usb4::exl3_decode_mode : 'K');
         if (usb4_map)
             std::fprintf(stderr, "ds4: USB4 experts %s\n", usb4_ready ? "connected" : "using the local CPU lane");
         uint64_t usb4_sent = 0, usb4_answered = 0, usb4_failed = 0, usb4_picks = 0;
@@ -16891,13 +16902,15 @@ struct Model::Impl {
                 }
                 const bool evo_tp1 = l.nm == 1 && devs.size() == 1 && usb4::tp1_enabled() &&
                                      g.nl == usb4::layers && g.n_exp == usb4::experts;
-                if (usb4_worker.available() && (lane_route & kDecodeLaneRequest) &&
-                    !l.mtp && (l.nm > 1 || evo_tp1) && !lane_par && l.lay.fmt == gg::kFmtMXFP4 &&
+                if (usb4_worker.available() && (lane_route & kDecodeLaneRequest) && !l.mtp && !lane_par &&
                     g.dim == usb4::Worker::dimension && g.ff == usb4::Worker::feed_forward &&
                     g.lim == usb4::Worker::swiglu_limit && l.k_exp == usb4::Worker::picks_per_row &&
                     T <= usb4::Worker::max_rows &&
-                    gg::expert_type(l.lay, 0) == gg::kTypeMXFP4 && gg::expert_type(l.lay, 1) == gg::kTypeMXFP4 &&
-                    gg::expert_type(l.lay, 2) == gg::kTypeMXFP4) {
+                    (exl3_remote ? evo_tp1 && l.n_cls == 1 && l.lay.fmt == 0 && l.lay.cb == 2
+                                 : (l.nm > 1 || evo_tp1) && l.lay.fmt == gg::kFmtMXFP4 &&
+                                   gg::expert_type(l.lay, 0) == gg::kTypeMXFP4 &&
+                                   gg::expert_type(l.lay, 1) == gg::kTypeMXFP4 &&
+                                   gg::expert_type(l.lay, 2) == gg::kTypeMXFP4)) {
                     std::vector<usb4::Worker::Pick> remote;
                     std::vector<std::pair<int, int>> local;
                     std::vector<int> rows;
@@ -19855,9 +19868,12 @@ struct Model::Impl {
         }();
         const bool evo_rows_eligible = evo_short_prefill ? T > 1 && T <= 1024 : T >= 2048;
         const bool evo_tp1 = L0.nm == 1 && tp1_evo_prefill();
+        const bool evo_exl3 = evo_tp1 && !pk.gguf && L0.n_cls == 1 && x3::mixed_supported(L0.lay);
+        const bool evo_mxfp4 = L0.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(L0.lay, 0) == gg::kTypeMXFP4 &&
+                               gg::expert_type(L0.lay, 1) == gg::kTypeMXFP4 &&
+                               gg::expert_type(L0.lay, 2) == gg::kTypeMXFP4;
         if (evo_rows_eligible && evo_prefill::Accelerator::enabled() && (L0.nm == 2 || evo_tp1) && !rhp && !xsum &&
-            L0.lay.fmt == gg::kFmtMXFP4 && gg::expert_type(L0.lay, 0) == gg::kTypeMXFP4 &&
-            gg::expert_type(L0.lay, 1) == gg::kTypeMXFP4 && gg::expert_type(L0.lay, 2) == gg::kTypeMXFP4 &&
+            (evo_mxfp4 || evo_exl3) &&
             g.dim == evo_prefill::dimension &&
             g.ff == usb4::Worker::feed_forward && g.lim == usb4::Worker::swiglu_limit &&
             l.k_exp == usb4::Worker::picks_per_row && S.skips(wp.k)) {
@@ -19868,7 +19884,7 @@ struct Model::Impl {
                 if (q < S.cp) first = L0.pv_n + S.b[q].j0 + S.b[q].n;
             }
             const bool safe = batches > P && c.C >= evo_prefill::layer_row_limit &&
-                              (evo_tp1 || cp_dma) && gg::usb4_prefill_compatible();
+                              (evo_tp1 || cp_dma) && (evo_exl3 || gg::usb4_prefill_compatible());
             if (evo_cost_log && mi == 0) arrival_us=trace_us();
             evo = evo_tp1 ? evo_prefill::tp1_job(safe ? first : -1)
                           : evo_prefill_accelerator.arrive(evo_key, mi, safe ? first : -1);
@@ -19879,7 +19895,8 @@ struct Model::Impl {
             }
             if (mi == 0) {
                 const auto& frontier = evo->first_cancellable;
-                if (frontier[0] >= 0 && (evo_tp1 || frontier[1] >= 0) && evo_prefill_accelerator.available()) {
+                if (frontier[0] >= 0 && (evo_tp1 || frontier[1] >= 0) &&
+                    evo_prefill_accelerator.available(evo_exl3 ? usb4::exl3_prefill_mode : 'P')) {
                     std::vector<evo_prefill::EligibleExpert> eligible;
                     int local_uploads = 0;
                     const int first_cancellable = evo_tp1 ? frontier[0] : std::max(frontier[0], frontier[1]);

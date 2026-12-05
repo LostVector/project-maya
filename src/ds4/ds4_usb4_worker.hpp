@@ -37,6 +37,8 @@ using Clock = std::chrono::steady_clock;
 inline constexpr int dimension = 5120, feed_forward = 2304, max_rows = 16, picks_per_row = 6;
 inline constexpr int layers = 40, experts = 384;
 inline constexpr float swiglu_limit = 10.0f;
+inline constexpr char exl3_decode_mode = 'X', exl3_prefill_mode = 'Y';
+inline constexpr bool is_prefill(char mode) { return mode == 'P' || mode == exl3_prefill_mode; }
 inline constexpr uint32_t magic = 0x31505255;
 inline constexpr size_t matrix_bytes = size_t(dimension) * feed_forward / 32 * 17;
 inline constexpr size_t expert_bytes = 3 * matrix_bytes;
@@ -190,7 +192,7 @@ public:
         sockaddr_in6 target{};
         Manifest manifest;
         if (!peer || !port || !map || !address(target, peer, port) || !manifest.read(map)) return false;
-        long timeout = mode == 'P' ? 24000 : 12000;
+        long timeout = is_prefill(mode) ? 24000 : 12000;
         if (const char* configured = std::getenv(timeout_option)) {
             char* tail = nullptr;
             timeout = std::strtol(configured, &tail, 10);
@@ -267,7 +269,7 @@ public:
         sequence_ = seq;
         rows_ = header.rows;
         deadline_ = Clock::now() + timeout_;
-        const auto send_deadline = mode_ == 'P' ? deadline_ :
+        const auto send_deadline = is_prefill(mode_) ? deadline_ :
             std::min(deadline_, Clock::now() + std::chrono::microseconds(250));
         observe("send");
         if (!socket_.write(frame_.data(), frame_.size(), send_deadline)) return fail("send");
@@ -341,7 +343,7 @@ private:
         return carrier;
     }
 
-    const char* phase() const { return mode_ == 'P' ? "prefill" : "decode"; }
+    const char* phase() const { return is_prefill(mode_) ? "prefill" : "decode"; }
 
     void schedule_retry() {
         retry_after_ = Clock::now() + backoff_;
