@@ -68,14 +68,14 @@ public:
 
     void set_metrics(usb4::LinkMetrics& metrics) { worker_.set_metrics(metrics); }
 
-    bool available() {
+    bool available(char mode = 'P') {
         const std::unique_lock lock(wire_mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return false;
         if (!attempted_) {
             attempted_ = true;
             (void)worker_.open(std::getenv("MAYA_DS4_EVO_PP_PEER"),
                                std::getenv("MAYA_DS4_EVO_PP_PORT"),
-                               std::getenv("MAYA_DS4_EVO_PP_MAP"), "MAYA_DS4_EVO_PP_TIMEOUT_US", 'P');
+                               std::getenv("MAYA_DS4_EVO_PP_MAP"), "MAYA_DS4_EVO_PP_TIMEOUT_US", mode);
         } else {
             worker_.refresh();
         }

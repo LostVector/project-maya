@@ -4,7 +4,8 @@
 #include "ds4_gguf.cuh"
 #include "ds4_kernels.cuh"
 
-#include "ds4_usb4_weights.hpp"
+#include "ds4_usb4_exl3.hpp"
+#include "maya/kernels/cpu/exl3_ref.hpp"
 
 #include <memory>
 #include <stdexcept>
@@ -13,6 +14,8 @@
 namespace {
 namespace gg = maya::ds4::gguf;
 namespace wire = maya::ds4::usb4;
+namespace x3 = maya::kernels::exl3;
+namespace cpu = maya::kernels::cpu;
 using namespace std::chrono_literals;
 
 void check(cudaError_t result) {
@@ -48,6 +51,7 @@ class Experts {
     Stream stream_;
     std::vector<std::unique_ptr<Device<uint8_t>>> slabs_;
     std::vector<uint8_t*> resident_;
+    std::vector<x3::ExpertLayout> exl3_layouts_;
     Device<unsigned long long> plan_{entries}, groups_{entries};
     Device<int> starts_{entries + 1}, indices_{entries}, count_{1}, input_rows_{entries}, output_rows_{entries};
     Device<uint16_t> prefill_hidden_{entries * wire::feed_forward};
@@ -69,8 +73,42 @@ public:
         std::fprintf(stderr, "Loaded %zu experts (%zu bytes)\n", resident_.size(), map.count * wire::expert_bytes);
     }
 
+    void load_exl3(wire::NativeExl3& native, const wire::Manifest& map) {
+        const auto& layouts = native.layouts();
+        size_t end = 0, first = 0, bytes = 0;
+        const auto digest = native.visit([&](size_t slot, const auto& layout, const auto& blob) {
+            if (slot == end) {
+                first = slot;
+                do { ++end; }
+                while (end < layouts.size() && end - first < experts_per_slab && layouts[end].k2 == layout.k2);
+                slabs_.push_back(std::make_unique<Device<uint8_t>>((end - first) * layout.bytes));
+            }
+            auto* destination = slabs_.back()->data + (slot - first) * layout.bytes;
+            resident_.push_back(destination);
+            x3::ExpertLayout device;
+            for (int role = 0; role < 3; ++role) {
+                device.k2[role] = layout.k2[role];
+                device.trellis[role] = layout.offsets[role][0];
+                device.suh[role] = layout.offsets[role][1];
+                device.svh[role] = layout.offsets[role][2];
+            }
+            exl3_layouts_.push_back(device);
+            check(cudaMemcpyAsync(destination, blob.data(), blob.size(), cudaMemcpyHostToDevice, stream_.handle));
+            check(cudaStreamSynchronize(stream_.handle));
+            bytes += blob.size();
+        });
+        if (digest != map.digest) throw std::runtime_error("native EXL3 tensors do not match the placement digest");
+        std::fprintf(stderr, "Loaded %zu EXL3 experts directly from native shards (%zu bytes)\n", resident_.size(), bytes);
+    }
+
+    char mode(bool prefill) const {
+        if (exl3_layouts_.empty()) return prefill ? 'P' : 'K';
+        return prefill ? wire::exl3_prefill_mode : wire::exl3_decode_mode;
+    }
+
     bool compute(uint32_t rows, std::vector<wire::Pick>& picks,
                  const std::vector<float>& input, std::vector<float>& output, bool prefill) {
+        if (picks.empty()) return false;
         std::array<unsigned long long, entries> plan{}, groups{};
         std::array<float, entries> scales{};
         std::array<int, entries + 1> starts{};
@@ -81,6 +119,9 @@ public:
         for (const auto& pick : picks) {
             if (pick.slot >= resident_.size() || pick.row >= rows || pick.original_pick >= wire::picks_per_row ||
                 !std::isfinite(pick.weight)) return false;
+            if (!exl3_layouts_.empty() &&
+                !std::equal(std::begin(exl3_layouts_[pick.slot].k2), std::end(exl3_layouts_[pick.slot].k2),
+                            std::begin(exl3_layouts_[picks.front().slot].k2))) return false;
             const auto address = reinterpret_cast<unsigned long long>(resident_[pick.slot]);
             const auto position = pick.row * stride + pick.original_pick;
             if (plan[position]) return false;
@@ -116,8 +157,12 @@ public:
         args.part = partial_.data;
         args.out = output_.data;
         args.out_stride = wire::dimension;
-        args.lay.fmt = gg::kFmtMXFP4;
-        for (int role = 0; role < 3; ++role) args.lay.trellis[role] = role * wire::matrix_bytes;
+        if (exl3_layouts_.empty()) {
+            args.lay.fmt = gg::kFmtMXFP4;
+            for (int role = 0; role < 3; ++role) args.lay.trellis[role] = role * wire::matrix_bytes;
+        } else {
+            args.lay = exl3_layouts_[picks.front().slot];
+        }
         args.k = wire::picks_per_row;
         args.n_embd = wire::dimension;
         args.n_ff = wire::feed_forward;
@@ -142,22 +187,39 @@ public:
             set.bounds = starts_.data;
             for (int i = 0; i < group_count; ++i)
                 set.max_rows = std::max(set.max_rows, starts[i+1] - starts[i]);
-            gg::resident_prefill(set, input_.data, input_rows_.data, prefill_hidden_.data, partial_.data, stream);
+            if (exl3_layouts_.empty()) {
+                gg::resident_prefill(set, input_.data, input_rows_.data, prefill_hidden_.data, partial_.data, stream);
+            } else {
+                if (!x3::mixed_supported(set.lay)) return false;
+                // All pointers in this frame use the same EXL3 layout. The
+                // pointer-based set kernels can address experts across slabs.
+                const auto [lo, hi] = std::minmax_element(groups.begin(), groups.begin() + group_count);
+                set.mix.n = 1;
+                set.mix.lo[0] = *lo;
+                set.mix.hi[0] = *hi + 1;
+                set.mix.lay[0] = set.lay;
+                x3::set_gate_up(set, input_.data, wire::dimension, input_rows_.data, prefill_hidden_.data,
+                               wire::feed_forward, stream);
+                x3::set_down(set, prefill_hidden_.data, wire::feed_forward, partial_.data, wire::dimension, stream);
+            }
             check(cudaMemsetAsync(output_.data, 0, output.size() * sizeof(float), stream));
             maya::ds4::moe_combine(output_.data, partial_.data, output_rows_.data, scales_.data,
                                   rows, wire::picks_per_row, 0, index_count, wire::dimension, stream);
-        } else if (!gg::win_experts(args, stream, /*cpu_order=*/true))
-            throw std::runtime_error("remote decode kernel rejected the expert job");
+        } else {
+            const bool ok = exl3_layouts_.empty() ? gg::win_experts(args, stream, /*cpu_order=*/true)
+                                                  : x3::win_experts(args, stream);
+            if (!ok) throw std::runtime_error("remote decode kernel rejected the expert job");
+        }
         check(cudaMemcpyAsync(output.data(), output_.data, output.size() * sizeof(float),
                               cudaMemcpyDeviceToHost, stream));
         check(cudaStreamSynchronize(stream));
-        return gg::launch_errors() == 0;
+        return exl3_layouts_.empty() ? gg::launch_errors() == 0 : x3::launch_errors() == 0;
     }
 };
 
 void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map,
                 bool prefill, std::mutex* shared_compute = nullptr) {
-    if (!wire::accept_placement(socket, map.digest, prefill ? 'P' : 'K')) return;
+    if (!wire::accept_placement(socket, map.digest, experts.mode(prefill))) return;
 
     std::vector<wire::Pick> picks;
     std::vector<float> input, output;
@@ -240,7 +302,8 @@ wire::Socket make_listener(sockaddr_in6 target) {
     return listener;
 }
 
-void serve(const char* bind, const char* port, const char* weights, const char* manifest, bool prefill, bool segmented, const char* prefill_port) {
+void serve(const char* bind, const char* port, const char* weights, const char* manifest,
+           bool prefill, bool segmented, const char* prefill_port, bool exl3) {
     sockaddr_in6 target{};
     if (!wire::address(target, bind, port))
         throw std::runtime_error("expected a link-local IPv6 address on thunderbolt0 and a valid port");
@@ -260,9 +323,14 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
             throw std::runtime_error("prefill mode requires a gfx1151 worker");
     }
     Experts experts;
-    const auto segments = segmented ? wire::read_weight_segments(weights) :
-        std::vector<wire::WeightSegment>{{weights, {}}};
-    experts.load(segments, map);
+    if (exl3) {
+        wire::NativeExl3 native(weights, wire::exl3_selection(map));
+        experts.load_exl3(native, map);
+    } else {
+        const auto segments = segmented ? wire::read_weight_segments(weights) :
+            std::vector<wire::WeightSegment>{{weights, {}}};
+        experts.load(segments, map);
+    }
     std::vector<wire::Pick> warm{{0, 0, 0, 1.0f}};
     std::vector<float> zero(wire::dimension), output(zero.size());
     if (!experts.compute(1, warm, zero, output, prefill)) throw std::runtime_error("decode kernel warmup failed");
@@ -301,26 +369,136 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
         serve_peer(*peer, experts, map, prefill, prefill_port ? &shared_compute : nullptr);
     throw std::runtime_error("TCP accept loop stopped");
 }
+void exl3_map(const char* pack, const char* selection) {
+    const auto ids = wire::exl3_selection(selection);
+    wire::NativeExl3 native(pack, ids);
+    const auto digest = native.visit([](size_t, const auto&, const auto&) {});
+    std::printf("%s\n", digest.c_str());
+    for (size_t slot = 0; slot < ids.size(); ++slot)
+        std::printf("%d %d %zu\n", ids[slot].layer, ids[slot].expert, slot);
+}
+
+// The core's scalar EXL3 decoder is independent of the device's grouped kernels.
+void reference_expert(const wire::NativeExl3::Layout& layout, const std::vector<uint8_t>& blob,
+                      int rows, const float* input, float weight, float* out) {
+    constexpr int dim = wire::dimension, ff = wire::feed_forward;
+    std::vector<float> inner(size_t(dim) * ff), gate(rows * ff), up(rows * ff), result(rows * dim);
+    const auto mv = [&](int role, int k, int n, const float* x, float* y) {
+        const auto offsets = layout.offsets[role];
+        cpu::exl3_inner_k2(reinterpret_cast<const uint32_t*>(blob.data() + offsets[0]), n / 16,
+                          k, n, layout.k2[role], 2, inner.data());
+        for (int row = 0; row < rows; ++row)
+            cpu::exl3_mv(inner.data(), reinterpret_cast<const uint16_t*>(blob.data() + offsets[1]),
+                         reinterpret_cast<const uint16_t*>(blob.data() + offsets[2]), k, n, x + row * k, y + row * n);
+    };
+    mv(0, dim, ff, input, gate.data());
+    mv(1, dim, ff, input, up.data());
+    for (int i = 0; i < rows * ff; ++i) {
+        const float g = std::min(gate[i], wire::swiglu_limit);
+        gate[i] = g / (1.f + std::exp(-g)) * std::clamp(up[i], -wire::swiglu_limit, wire::swiglu_limit);
+    }
+    mv(2, ff, dim, gate.data(), result.data());
+    for (int i = 0; i < rows * dim; ++i) out[i] += weight * result[i];
+}
+
+void check_exl3(const char* pack, const char* placement, bool gpu) {
+    wire::Manifest map;
+    if (!map.read(placement) || map.count > 8)
+        throw std::runtime_error("the EXL3 correctness fixture needs one to eight experts");
+    wire::NativeExl3 native(pack, wire::exl3_selection(map));
+    std::unique_ptr<Experts> worker;
+    if (gpu) {
+        int device = 0;
+        hipDeviceProp_t properties{};
+        check(hipGetDevice(&device));
+        check(hipGetDeviceProperties(&properties, device));
+        std::fprintf(stderr, "Running isolated EXL3 decode fixture on %s\n", properties.gcnArchName);
+        worker = std::make_unique<Experts>();
+        worker->load_exl3(native, map);
+    } else if (native.visit([](size_t, const auto&, const auto&) {}) != map.digest) {
+        throw std::runtime_error("native EXL3 tensors do not match the placement digest");
+    }
+
+    std::vector<uint8_t> blob;
+    for (size_t first = 0, end; first < map.count; first = end) {
+        end = first + 1;
+        const auto& layout = native.layouts()[first];
+        while (end < map.count && native.layouts()[end].k2 == layout.k2 && end - first < 2) ++end;
+        for (const int rows : {1, 4}) {
+            std::vector<float> input(rows * wire::dimension), reference(input.size()), output(input.size());
+            for (size_t i = 0; i < input.size(); ++i)
+                input[i] = .12f * std::sin(float(i) * .0123f) + .07f * std::cos(float(i) * .025f);
+            std::vector<wire::Pick> picks;
+            for (size_t slot = first; slot < end; ++slot) {
+                native.read(slot, blob);
+                const float weight = slot == first ? .625f : .375f;
+                reference_expert(layout, blob, rows, input.data(), weight, reference.data());
+                for (int row = 0; row < rows; ++row)
+                    picks.push_back({uint32_t(slot), uint32_t(row), uint32_t((slot - first) * 3), weight});
+            }
+            if (worker && !worker->compute(rows, picks, input, output, false))
+                throw std::runtime_error("device rejected EXL3 correctness fixture");
+            const auto verify = [&](const char* phase) {
+                float peak = 0.f, max_diff = 0.f;
+                for (size_t i = 0; i < reference.size(); ++i) {
+                    if (!std::isfinite(reference[i]) || (worker && !std::isfinite(output[i])))
+                        throw std::runtime_error("nonfinite EXL3 fixture output");
+                    peak = std::max(peak, std::abs(reference[i]));
+                    if (worker) max_diff = std::max(max_diff, std::abs(reference[i] - output[i]));
+                }
+                std::printf("phase=%s slots=%zu-%zu K2=%d/%d/%d rows=%d reference_max=%.7g max_diff=%.7g\n",
+                            phase, first, end - 1, layout.k2[0], layout.k2[1], layout.k2[2], rows, peak, max_diff);
+                if (!(peak > 0.f) || max_diff > .003f * peak)
+                    throw std::runtime_error("EXL3 fixture exceeds the reference tolerance");
+            };
+            verify(worker ? "decode" : "reference");
+            if (worker) {
+                if (!worker->compute(rows, picks, input, output, true))
+                    throw std::runtime_error("device rejected EXL3 prompt fixture");
+                verify("prefill");
+            }
+        }
+    }
+}
 }  // namespace
 
 int main(int argc, char** argv) {
-    bool prefill = false, segmented = false;
+    if (argc == 4) {
+        try {
+            if (std::strcmp(argv[1], "--exl3-map") == 0) {
+                exl3_map(argv[2], argv[3]);
+                return 0;
+            }
+            if (std::strcmp(argv[1], "--check-exl3") == 0 || std::strcmp(argv[1], "--reference-exl3") == 0) {
+                check_exl3(argv[2], argv[3], std::strcmp(argv[1], "--check-exl3") == 0);
+                return 0;
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "EXL3 fixture: %s\n", error.what());
+            return 1;
+        }
+    }
+    bool prefill = false, segmented = false, exl3 = false;
     const char* prefill_port = nullptr;
     bool valid = argc >= 5 && argc <= 8;
     for (int i = 5; i < argc && valid; ++i) {
         if (std::strcmp(argv[i], "--prefill") == 0 && !prefill) prefill = true;
         else if (std::strcmp(argv[i], "--segments") == 0 && !segmented) segmented = true;
+        else if (std::strcmp(argv[i], "--exl3") == 0 && !exl3) exl3 = true;
         else if (std::strcmp(argv[i], "--prefill-port") == 0 && !prefill_port && i + 1 < argc)
             prefill_port = argv[++i];
         else valid = false;
     }
-    if (!valid || (prefill && prefill_port)) {
+    if (!valid || (prefill && prefill_port) || (exl3 && segmented)) {
         std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights-or-list> <expert-map> "
-                             "[--prefill | --prefill-port port] [--segments]\n", argv[0]);
+                             "[--prefill | --prefill-port port] [--segments | --exl3]\n"
+                             "       %s --exl3-map <native-index-dir> <selection-tsv>\n"
+                             "       %s --check-exl3|--reference-exl3 <native-index-dir> <expert-map>\n",
+                     argv[0], argv[0], argv[0]);
         return 2;
     }
     try {
-        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port);
+        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port, exl3);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "maya-ds4-tcp-worker: %s\n", error.what());
