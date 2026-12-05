@@ -7,7 +7,7 @@
 #include <stdexcept>
 #include <vector>
 
-namespace maya::ds4::evo_prefill {
+namespace maya::ds4::expert_server_prefill {
 
 struct EligibleExpert {
     int virtual_slot;
@@ -38,7 +38,7 @@ inline Admission admit(std::span<const EligibleExpert> candidates,
         policy.max_rows_per_expert < 1 || policy.max_rows_per_layer < 1 ||
         policy.max_remote_job_us < 1 || policy.staging_us < 0 ||
         !(policy.copy_bytes_per_us > 0.))
-        throw std::invalid_argument("invalid Evo prefill admission input");
+        throw std::invalid_argument("invalid expert server prefill admission input");
 
     std::vector<EligibleExpert> ordered;
     for (const auto& expert : candidates) {
@@ -70,4 +70,4 @@ inline Admission admit(std::span<const EligibleExpert> candidates,
     return choice;
 }
 
-}  // namespace maya::ds4::evo_prefill
+}  // namespace maya::ds4::expert_server_prefill

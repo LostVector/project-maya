@@ -493,9 +493,9 @@ REAL_VRAM = "dev pci total free weights kv kv_ram act drafter window pool tail b
 # the Windows-APU line (INFO gpu_commit_capped_gb / pagefile_hint_gb: printed beside the first only when the page file
 # keeps experts off the GPU) - and the server's own max_context
 NOT_GLM_INFO = {"engram_lookups", "helper_allocated_bytes", "helper_slots", "gpu_commit_capped_gb", "pagefile_hint_gb",
-                "max_context", "evo_configured", "evo_mapped_experts", "evo_pack_bytes",
-                "evo_peer_reachable", "evo_prefill_mapped_experts", "evo_prefill_pack_bytes",
-                "evo_worker_check", "evo_worker_sha256"}
+                "max_context", "expert_server_configured", "expert_server_mapped_experts", "expert_server_pack_bytes",
+                "expert_server_peer_reachable", "expert_server_prefill_mapped_experts", "expert_server_prefill_pack_bytes",
+                "expert_server_worker_check", "expert_server_worker_sha256"}
 
 
 def printf_keys(src: str, start: str, must: str = "") -> list[list[str]]:

@@ -7,7 +7,7 @@
 #include <limits>
 #include <string>
 
-namespace maya::ds4::usb4 {
+namespace maya::ds4::expert_server {
 
 struct LinkMetrics {
     std::atomic<int> connected{-1};
@@ -50,10 +50,10 @@ struct LinkMetrics {
         if (!n) return {};
         std::sort(rtt.begin(), rtt.begin() + n);
         std::sort(service.begin(), service.begin() + n);
-        return " evo_rtt_p50_ms=" + std::to_string(rtt[(n - 1) / 2] / 1000.) +
-               " evo_rtt_p95_ms=" + std::to_string(rtt[(95 * n + 99) / 100 - 1] / 1000.) +
-               " evo_worker_p50_ms=" + std::to_string(service[(n - 1) / 2] / 1000.);
+        return " expert_server_rtt_p50_ms=" + std::to_string(rtt[(n - 1) / 2] / 1000.) +
+               " expert_server_rtt_p95_ms=" + std::to_string(rtt[(95 * n + 99) / 100 - 1] / 1000.) +
+               " expert_server_worker_p50_ms=" + std::to_string(service[(n - 1) / 2] / 1000.);
     }
 };
 
-}  // namespace maya::ds4::usb4
+}  // namespace maya::ds4::expert_server

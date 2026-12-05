@@ -1,13 +1,13 @@
 #pragma once
 
-#include "ds4_usb4_worker.hpp"
+#include "ds4_expert_server_client.hpp"
 
 #ifdef __linux__
 #include <condition_variable>
 #include <memory>
 #include <mutex>
 
-namespace maya::ds4::usb4 {
+namespace maya::ds4::expert_server {
 
 // The accept loop can revoke a silent session without waiting on the GPU.
 // Only the consumer uses the expert buffers, so GPU work stays serialized.
@@ -50,5 +50,5 @@ private:
     bool stopped_ = false;
 };
 
-} // namespace maya::ds4::usb4
+} // namespace maya::ds4::expert_server
 #endif

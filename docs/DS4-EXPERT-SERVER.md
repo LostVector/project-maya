@@ -1,32 +1,39 @@
-# Decode expert offload over USB4 TCP
+# DeepSeek expert server
+
+`maya-expert-server` holds some of DeepSeek's routed experts on a
+second machine and runs them for the lead over TCP. It was called the
+USB4 or Evo worker (`maya-ds4-tcp-worker`) before; the old
+`MAYA_DS4_USB4_*` and `MAYA_DS4_EVO_*` variables, the `--evo-*` doctor
+options and `-DMAYA_BUILD_DS4_TCP_WORKER=ON` are still accepted.
 
 A Linux Maya lead can send some DeepSeek Q4_K_XL CPU-fallback
-expert work to a second Linux host with a Radeon iGPU. The worker
+expert work to a second Linux host with a Radeon iGPU. The expert server
 loads its selected experts once. The lead sends activations, expert
-IDs and router weights, then combines the worker's partial sums
+IDs and router weights, then combines the server's partial sums
 with local work. The lead retains its CPU fallback weights and
 can finish the same decode step if the connection fails.
 
 This opt-in path targets the DeepSeek V4.1 Flash 1017 MXFP4 expert
-geometry and a tensor-parallel Linux ROCm lead. The tested worker
+geometry and a tensor-parallel Linux ROCm lead. The tested server
 was Strix Halo `gfx1151`. The transport requires little-endian
-hosts and a trusted direct USB4 link on `thunderbolt0`. The model
+hosts and a trusted direct USB4 link: both sides use `thunderbolt0`,
+and the server accepts peers only on a `thunderbolt*` interface. The model
 and prompt stay on the lead. Routed activations and metadata cross
 the cable without encryption.
 
 ## Build and prepare the pack
 
 In a configured Maya ROCm build, enable
-`-DMAYA_BUILD_DS4_TCP_WORKER=ON` on the helper and build the
-`maya-ds4-tcp-worker` target. The target links OpenSSL Crypto to
+`-DMAYA_BUILD_EXPERT_SERVER=ON` on the helper and build the
+`maya-expert-server` target. The target links OpenSSL Crypto to
 verify the resident expert payload at startup. For example, with
 a system ROCm SDK and its OpenSSL development headers installed:
 
 ```sh
 cmake -S . -B build-worker -DMAYA_ENABLE_CUDA=OFF -DMAYA_ENABLE_HIP=ON \
   -DMAYA_PREFILL_MMQ=ON -DCMAKE_HIP_ARCHITECTURES=gfx1151 \
-  -DMAYA_BUILD_DS4_TCP_WORKER=ON -DCMAKE_BUILD_TYPE=Release
-cmake --build build-worker --target maya-ds4-tcp-worker -j
+  -DMAYA_BUILD_EXPERT_SERVER=ON -DCMAKE_BUILD_TYPE=Release
+cmake --build build-worker --target maya-expert-server -j
 ```
 
 Use the normal ROCm build of `maya-ds4` on the lead. Write an ordered
@@ -37,30 +44,30 @@ residency selection. Export from the same Q4_K_XL pack the lead uses.
 python3 tools/ds4/export_tcp_experts.py /path/to/pack experts.txt /path/to/export
 ```
 
-Each selected expert takes 18,800,640 bytes plus worker overhead.
-Copy `experts.bin` and `experts.map` together to the worker. Keep
-the identical map on the lead. The worker verifies the digest on
+Each selected expert takes 18,800,640 bytes plus server overhead.
+Copy `experts.bin` and `experts.map` together to the expert server. Keep
+the identical map on the lead. The expert server verifies the digest on
 the first line of the map against the loaded weights, and the lead
 uses that digest in the connection handshake.
 
 ## Launch
 
-Use the worker's IPv6 link-local address without the scope suffix as
-the first argument. The worker and lead both resolve the scope from
+Use the server's IPv6 link-local address without the scope suffix as
+the first argument. The expert server and lead both resolve the scope from
 their local `thunderbolt0` interface.
 
 ```sh
-build-worker/maya-ds4-tcp-worker fe80::1234 45581 /path/to/experts.bin /path/to/experts.map
+build-worker/maya-expert-server fe80::1234 45581 /path/to/experts.bin /path/to/experts.map
 ```
 
-Wait for the worker to report readiness. Add the following to the
+Wait for the expert server to report readiness. Add the following to the
 lead's engine environment, substituting the same address and port.
 
 ```sh
-export MAYA_DS4_USB4_PEER=fe80::1234
-export MAYA_DS4_USB4_PORT=45581
-export MAYA_DS4_USB4_MAP=/path/to/experts.map
-export MAYA_DS4_USB4_TIMEOUT_US=12000
+export MAYA_DS4_EXPERT_SERVER_PEER=fe80::1234
+export MAYA_DS4_EXPERT_SERVER_PORT=45581
+export MAYA_DS4_EXPERT_SERVER_MAP=/path/to/experts.map
+export MAYA_DS4_EXPERT_SERVER_TIMEOUT_US=12000
 ```
 
 Start `maya-ds4` normally. All three connection settings are required
@@ -70,44 +77,44 @@ bad reply, timeout or disconnect, it closes the lane and recomputes the
 original CPU job. A background handshake reconnects that lane while
 other work continues. The lead re-resolves the Thunderbolt interface
 index and checks carrier before a link-local reconnect. A new connection
-supersedes the prior session on its listener. Worker sessions wait for
+supersedes the prior session on its listener. Server sessions wait for
 the next request without an idle deadline. TCP keepalive uses a
 two-second idle period, one-second probe interval, three probes and a
-five-second user timeout. The worker still gives active requests two
+five-second user timeout. The expert server still gives active requests two
 seconds. The MTP draft lane and unsupported model geometries use the
 local path. Grouped speculative target verification can use offload.
 
-Run the host-only regression with `ctest -R ds4_tcp_decode_test` from
+Run the host-only regression with `ctest -R ds4_expert_server_decode_test` from
 a tests-enabled build. It covers normal replies, truncated replies,
 wrong sequence IDs, nonfinite results, reconnect, and a superseded
-idle reader. With OpenSSL Crypto available, run `ds4_tcp_weights_test`
+idle reader. With OpenSSL Crypto available, run `ds4_expert_server_weights_test`
 to check segmented weight loading and integrity validation.
 
-## Experimental prefill worker
+## Experimental prefill server
 
-The same export format can be used for prefill. Start the worker on
+The same export format can be used for prefill. Start the expert server on
 a dedicated port with the prefill arithmetic selected:
 
 ```sh
-build-worker/maya-ds4-tcp-worker fe80::1234 45582 /path/to/experts.bin /path/to/experts.map --prefill
-export MAYA_DS4_EVO_PP_PEER=fe80::1234
-export MAYA_DS4_EVO_PP_PORT=45582
-export MAYA_DS4_EVO_PP_MAP=/path/to/experts.map
+build-worker/maya-expert-server fe80::1234 45582 /path/to/experts.bin /path/to/experts.map --prefill
+export MAYA_DS4_EXPERT_SERVER_PP_PEER=fe80::1234
+export MAYA_DS4_EXPERT_SERVER_PP_PORT=45582
+export MAYA_DS4_EXPERT_SERVER_PP_MAP=/path/to/experts.map
 ```
 
-Prefill uses a gfx1151 worker and two RDNA4 tensor-parallel ranks on
+Prefill uses a gfx1151 expert server and two RDNA4 tensor-parallel ranks on
 the lead with MXFP4 experts, the E8M0 FP8 prefill mode and pinned
 packed expert shards. It can offload lightly routed experts whose
 uploads have yet to be submitted on either rank. Both ranks retain
 their local weights. On a failed RPC, both recompute the selected
 shards before continuing, and later work stays local. Prefill and
 decode have independent connections and distinct handshakes. Use
-`--prefill-port` to serve both lanes with one resident set. The worker
+`--prefill-port` to serve both lanes with one resident set. The expert server
 serializes use of the shared device buffers. The separate
 `--prefill` mode can still serve prefill alone.
 
 ```sh
-build-worker/maya-ds4-tcp-worker fe80::1234 45782 /path/to/weights.segments \
+build-worker/maya-expert-server fe80::1234 45782 /path/to/weights.segments \
   /path/to/experts.map --segments --prefill-port 45821
 ```
 
@@ -118,17 +125,17 @@ reports ready. The local R4 serving profile uses one 5,939-expert,
 104 GiB set and the identical map on both hosts.
 
 The connection gives each frame a 24 ms deadline. Set
-`MAYA_DS4_EVO_PP_TIMEOUT_US` to override it. Prefill reuses a pinned
+`MAYA_DS4_EXPERT_SERVER_PP_TIMEOUT_US` to override it. Prefill reuses a pinned
 host activation buffer per active chunk when possible. Set
-`MAYA_DS4_EVO_PP_PINNED=0` to compare pageable staging, or set
-`MAYA_DS4_EVO_PP_TRACE=1` to record the staging and join timings.
+`MAYA_DS4_EXPERT_SERVER_PP_PINNED=0` to compare pageable staging, or set
+`MAYA_DS4_EXPERT_SERVER_PP_TRACE=1` to record the staging and join timings.
 Both wire directions use FP32.
 
 The default prefill admission considers batches of at least 2,048
-rows. Set `MAYA_DS4_EVO_PP_SHORT_MAX_ROWS=1024` to consider batches of
-2–1,024 rows instead. Add `MAYA_DS4_EVO_PP_BALANCE=1` to trim admitted
+rows. Set `MAYA_DS4_EXPERT_SERVER_PP_SHORT_MAX_ROWS=1024` to consider batches of
+2–1,024 rows instead. Add `MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1` to trim admitted
 short-tail frames until their predicted finish fits the remaining
 local copy window. Both settings apply only when the prefill endpoint
 is configured. Verify routing and model quality for each serving
 profile. See [local R9700 settings](LOCAL-R9700-SETTINGS.md) for the
-RDNA4 lead profile tested with the shared worker.
+RDNA4 lead profile tested with the shared expert server.

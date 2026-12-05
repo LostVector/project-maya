@@ -119,7 +119,7 @@ void lane_parity_mode(int mode);
 
 /// Launch failures of these kernels since the process started (each is also printed).
 #if defined(MAYA_USE_HIP)
-bool usb4_prefill_compatible();
+bool expert_server_prefill_compatible();
 void resident_prefill(const x3::SetArgs& sa, const float* x, const int* rows, uint16_t* hidden,
                       float* partial, cudaStream_t stream);
 #endif

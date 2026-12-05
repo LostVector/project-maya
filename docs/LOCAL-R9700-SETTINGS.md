@@ -278,7 +278,7 @@ Use the verified 5,939-expert map from the lead's exact Q4_K_XL pack
 gfx1151 worker loads the same 104 GiB once for FP32 decode on 45782
 and FP32 prefill on 45821. Start it before Maya. Use the Evo's
 link-local address and the same map on each endpoint. Follow the
-[USB4 worker setup](DS4-TCP-DECODE.md) for build and weight integrity
+[expert server setup](DS4-EXPERT-SERVER.md) for build and weight integrity
 checks.
 
 Set these values in the serving engine's environment. Substitute the
@@ -314,16 +314,16 @@ MAYA_DS4_ADAPTIVE_PREFILL_MAX=0
 MAYA_DS4_LATE_FILE=/path/to/r4-serving-vram-late.txt
 MAYA_DS4_LT_STORE=/path/to/r4-serving-lt-picks.txt
 MAYA_DS4_SLOT_DIR=/path/to/r4-serving-slots
-MAYA_DS4_USB4_PEER=fe80::1234
-MAYA_DS4_USB4_PORT=45782
-MAYA_DS4_USB4_MAP=/path/to/lead-map.tsv
-MAYA_DS4_USB4_TIMEOUT_US=12000
-MAYA_DS4_EVO_PP_PEER=fe80::1234
-MAYA_DS4_EVO_PP_PORT=45821
-MAYA_DS4_EVO_PP_MAP=/path/to/lead-map.tsv
-MAYA_DS4_EVO_PP_TIMEOUT_US=24000
-MAYA_DS4_EVO_PP_SHORT_MAX_ROWS=1024
-MAYA_DS4_EVO_PP_BALANCE=1
+MAYA_DS4_EXPERT_SERVER_PEER=fe80::1234
+MAYA_DS4_EXPERT_SERVER_PORT=45782
+MAYA_DS4_EXPERT_SERVER_MAP=/path/to/lead-map.tsv
+MAYA_DS4_EXPERT_SERVER_TIMEOUT_US=12000
+MAYA_DS4_EXPERT_SERVER_PP_PEER=fe80::1234
+MAYA_DS4_EXPERT_SERVER_PP_PORT=45821
+MAYA_DS4_EXPERT_SERVER_PP_MAP=/path/to/lead-map.tsv
+MAYA_DS4_EXPERT_SERVER_PP_TIMEOUT_US=24000
+MAYA_DS4_EXPERT_SERVER_PP_SHORT_MAX_ROWS=1024
+MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1
 MAYA_DS4_RESUMED_BATCH_MIN=64
 MAYA_DS4_RESUMED_BATCH_MAX=511
 MAYA_DS4_SPIN_DIAGNOSTICS=1

@@ -1,12 +1,14 @@
-#include "../src/ds4/ds4_usb4_prefill_pack.hpp"
-#include "../src/ds4/ds4_usb4_sessions.hpp"
-#include "../src/ds4/ds4_usb4_tp1.hpp"
+#include "../src/ds4/ds4_expert_server_env.hpp"
+#include "../src/ds4/ds4_expert_server_prefill_pack.hpp"
+#include "../src/ds4/ds4_expert_server_sessions.hpp"
+#include "../src/ds4/ds4_expert_server_tp1.hpp"
 
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <thread>
 
-namespace wire = maya::ds4::usb4;
+namespace wire = maya::ds4::expert_server;
 using namespace std::chrono_literals;
 
 namespace {
@@ -15,7 +17,7 @@ void expect(bool condition, const char* detail) {
 }
 
 void exercise_prefill_pack() {
-    using namespace maya::ds4::evo_prefill;
+    using namespace maya::ds4::expert_server_prefill;
     constexpr std::uint64_t shard_bytes = 9'400'320;
     const std::array candidates{
         EligibleExpert{0, 12, 1}, EligibleExpert{1, 99, 3}, EligibleExpert{2, 8, 3},
@@ -53,14 +55,14 @@ void exercise_tp1_decode_balance() {
     wire::Tp1DecodePolicy policy;
     expect(wire::balance_tp1(picks, policy) == std::vector<bool>{true, true, false, false},
            "single GPU balance selects whole experts, preserves unmapped work and leaves a residual");
-    policy.evo_base_us = 10000;
+    policy.expert_server_base_us = 10000;
     expect(wire::balance_tp1(picks, policy) == std::vector<bool>(picks.size()),
            "slower link leaves all picks local");
     expect(wire::balance_tp1({}, policy).empty(), "empty routed CPU lane has no RPC");
 }
 
 void exercise_tp1_prefill_finish() {
-    using namespace maya::ds4::evo_prefill;
+    using namespace maya::ds4::expert_server_prefill;
     const auto job = tp1_job(4);
     expect(job->first_cancellable[0] == 4 && job->first_cancellable[1] < 0,
            "single GPU owns the only copy frontier");
@@ -352,8 +354,28 @@ void exercise_flapping() {
 }
 }  // namespace
 
+void exercise_legacy_environment() {
+    const auto same = [](const char* value, const char* expected) {
+        return value && std::string_view(value) == expected;
+    };
+    ::unsetenv("MAYA_DS4_EXPERT_SERVER_MAP");
+    ::unsetenv("MAYA_DS4_EXPERT_SERVER_PP_PEER");
+    ::unsetenv("MAYA_DS4_EXPERT_SERVER_TP1");
+    ::setenv("MAYA_DS4_USB4_MAP", "decode.tsv", 1);
+    ::setenv("MAYA_DS4_EVO_PP_PEER", "fe80::2", 1);
+    ::setenv("MAYA_DS4_USB4_TP1", "1", 1);
+    expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_MAP"), "decode.tsv"), "old decode-link name");
+    expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_PP_PEER"), "fe80::2"), "old prefill name");
+    expect(!wire::env("MAYA_DS4_EXPERT_SERVER_TP1"), "decode-link prefix only for the decode link");
+    ::setenv("MAYA_DS4_EXPERT_SERVER_MAP", "new.tsv", 1);
+    expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_MAP"), "new.tsv"), "new name wins");
+    for (const char* name : {"MAYA_DS4_EXPERT_SERVER_MAP", "MAYA_DS4_USB4_MAP", "MAYA_DS4_EVO_PP_PEER", "MAYA_DS4_USB4_TP1"})
+        ::unsetenv(name);
+}
+
 int main() {
     try {
+        exercise_legacy_environment();
         exercise_prefill_pack();
         exercise_tp1_decode_balance();
         exercise_tp1_prefill_finish();

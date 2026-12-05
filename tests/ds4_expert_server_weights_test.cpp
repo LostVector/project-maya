@@ -1,11 +1,11 @@
-#include "../src/ds4/ds4_usb4_exl3.hpp"
+#include "../src/ds4/ds4_expert_server_exl3.hpp"
 
 #include <filesystem>
 
-namespace wire = maya::ds4::usb4;
+namespace wire = maya::ds4::expert_server;
 
 int main() {
-    char name[] = "/tmp/maya-usb4-weights-XXXXXX";
+    char name[] = "/tmp/maya-expert-server-weights-XXXXXX";
     const char* path = mkdtemp(name);
     if (!path) return 1;
     const std::filesystem::path root(path);

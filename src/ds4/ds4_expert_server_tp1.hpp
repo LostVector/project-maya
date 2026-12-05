@@ -1,23 +1,23 @@
 #pragma once
 
-#include "ds4_usb4_finish_time.hpp"
-#include "ds4_usb4_prefill_transport.hpp"
+#include "ds4_expert_server_finish_time.hpp"
+#include "ds4_expert_server_prefill_transport.hpp"
 
 #include <bit>
 #include <string_view>
 
-namespace maya::ds4::usb4 {
+namespace maya::ds4::expert_server {
 
 inline bool tp1_enabled() {
     static const bool enabled = [] {
-        const char* value = std::getenv("MAYA_DS4_EVO_TP1");
+        const char* value = expert_server::env("MAYA_DS4_EXPERT_SERVER_TP1");
         return value && std::string_view(value) == "1";
     }();
     return enabled;
 }
 
 inline int tp1_cost(const char* name, int fallback, int minimum = 0) {
-    const char* value = std::getenv(name);
+    const char* value = env(name);
     if (!value || !*value) return fallback;
     char* end = nullptr;
     const long parsed = std::strtol(value, &end, 10);
@@ -27,19 +27,19 @@ inline int tp1_cost(const char* name, int fallback, int minimum = 0) {
 struct Tp1DecodePolicy {
     int cpu_expert_us = 350;
     int cpu_repeat_us = 90;
-    int evo_base_us = 175;
-    int evo_expert_us = 90;
-    int evo_repeat_us = 15;
+    int expert_server_base_us = 175;
+    int expert_server_expert_us = 90;
+    int expert_server_repeat_us = 15;
     int min_gain_us = 30;
 
     static Tp1DecodePolicy environment() {
         return {
-            tp1_cost("MAYA_DS4_EVO_TP1_CPU_EXPERT_US", 350, 1),
-            tp1_cost("MAYA_DS4_EVO_TP1_CPU_REPEAT_US", 90),
-            tp1_cost("MAYA_DS4_EVO_TP1_DECODE_BASE_US", 175),
-            tp1_cost("MAYA_DS4_EVO_TP1_DECODE_EXPERT_US", 90),
-            tp1_cost("MAYA_DS4_EVO_TP1_DECODE_REPEAT_US", 15),
-            tp1_cost("MAYA_DS4_EVO_TP1_DECODE_MIN_GAIN_US", 30, 1)
+            tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_CPU_EXPERT_US", 350, 1),
+            tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_CPU_REPEAT_US", 90),
+            tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_DECODE_BASE_US", 175),
+            tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_DECODE_EXPERT_US", 90),
+            tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_DECODE_REPEAT_US", 15),
+            tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_DECODE_MIN_GAIN_US", 30, 1)
         };
     }
 };
@@ -85,10 +85,10 @@ inline std::vector<bool> balance_tp1(std::span<const Tp1DecodePick> picks, const
         const int experts = int(i + 1);
         remote_picks += int(group.end - group.begin);
         rows |= group.rows;
-        const int evo_us = transport_us(std::popcount(rows), dimension * 2 * sizeof(float)) +
-                           policy.evo_base_us + experts * policy.evo_expert_us +
-                           (remote_picks - experts) * policy.evo_repeat_us;
-        const int finish = std::max(evo_us, cpu_us(all_experts - experts, all_picks - remote_picks));
+        const int expert_server_us = transport_us(std::popcount(rows), dimension * 2 * sizeof(float)) +
+                           policy.expert_server_base_us + experts * policy.expert_server_expert_us +
+                           (remote_picks - experts) * policy.expert_server_repeat_us;
+        const int finish = std::max(expert_server_us, cpu_us(all_experts - experts, all_picks - remote_picks));
         if (finish <= best_us) {
             best_us = finish;
             best_groups = i + 1;
@@ -100,18 +100,18 @@ inline std::vector<bool> balance_tp1(std::span<const Tp1DecodePick> picks, const
     return take;
 }
 
-}  // namespace maya::ds4::usb4
+}  // namespace maya::ds4::expert_server
 
-namespace maya::ds4::evo_prefill {
+namespace maya::ds4::expert_server_prefill {
 
 inline const Policy& tp1_prefill_policy() {
     static const auto policy = [] {
         Policy value;
-        value.copy_bytes_per_us = usb4::tp1_cost("MAYA_DS4_EVO_TP1_PP_COPY_BYTES_PER_US", 14340, 1);
-        value.staging_us = usb4::tp1_cost("MAYA_DS4_EVO_TP1_PP_STAGING_US", 3500);
-        value.max_remote_job_us = usb4::tp1_cost("MAYA_DS4_EVO_TP1_PP_ADMISSION_FRAME_US", 4000, 1);
-        value.frame_floor_us = usb4::tp1_cost("MAYA_DS4_EVO_TP1_PP_FRAME_FLOOR_US", 8437, 1);
-        value.overlap_ceiling_us = usb4::tp1_cost("MAYA_DS4_EVO_TP1_PP_OVERLAP_US", 54037, 1);
+        value.copy_bytes_per_us = expert_server::tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_PP_COPY_BYTES_PER_US", 14340, 1);
+        value.staging_us = expert_server::tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_PP_STAGING_US", 3500);
+        value.max_remote_job_us = expert_server::tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_PP_ADMISSION_FRAME_US", 4000, 1);
+        value.frame_floor_us = expert_server::tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_PP_FRAME_FLOOR_US", 8437, 1);
+        value.overlap_ceiling_us = expert_server::tp1_cost("MAYA_DS4_EXPERT_SERVER_TP1_PP_OVERLAP_US", 54037, 1);
         return value;
     }();
     return policy;
@@ -132,4 +132,4 @@ bool finish_tp1(const Work& work, const Reply& reply, Merge&& merge, Retry&& ret
     return true;
 }
 
-}  // namespace maya::ds4::evo_prefill
+}  // namespace maya::ds4::expert_server_prefill

@@ -60,6 +60,12 @@ def assignment(env, key):
     return env.get("MAYA_" + key, env.get(key))
 
 
+def expert_server_assignment(env, key):
+    """DS4_EXPERT_SERVER_<key>, or its name before the rename (DS4_USB4_ for the decode link, else DS4_EVO_)."""
+    value = assignment(env, "DS4_EXPERT_SERVER_" + key)
+    return value if value is not None else assignment(env, ("DS4_USB4_" if key in ("PEER", "PORT") else "DS4_EVO_") + key)
+
+
 def numeric(value, default=None):
     try:
         parsed = float(value)
@@ -232,50 +238,50 @@ def storage_check(host, options):
             return
 
 
-def evo_checks(host, env, options):
+def expert_server_checks(host, env, options):
     endpoints = [(peer, int(port)) for peer, port in (
-        (assignment(env, "DS4_USB4_PEER"), numeric(assignment(env, "DS4_USB4_PORT"), 45782)),
-        (assignment(env, "DS4_EVO_PP_PEER"), numeric(assignment(env, "DS4_EVO_PP_PORT"), 45821)))
+        (expert_server_assignment(env, "PEER"), numeric(expert_server_assignment(env, "PORT"), 45782)),
+        (expert_server_assignment(env, "PP_PEER"), numeric(expert_server_assignment(env, "PP_PORT"), 45821)))
                  if peer and not peer.startswith("-") and 0 < port <= 65535]
     if not endpoints or options.startup:
         return
-    targets = {peer if "%" in peer or not options.evo_interface or not peer.lower().startswith("fe80:")
-               else f"{peer}%{options.evo_interface}" for peer, _ in endpoints}
+    targets = {peer if "%" in peer or not options.expert_server_interface or not peer.lower().startswith("fe80:")
+               else f"{peer}%{options.expert_server_interface}" for peer, _ in endpoints}
     for peer in sorted(targets):
         cmd = ["ping", "-n", "-c", "3", "-W", "0.5", "--", peer]
         result = host.command(cmd, timeout=4)
         stats = re.search(r"= [\d.]+/([\d.]+)/[\d.]+/[\d.]+ ms", result.stdout) if result else None
         reachable = result is not None and result.returncode == 0
-        yield note("evo-rtt", f"Evo {peer}: " + (f"reachable, average RTT {stats[1]} ms" if stats else
+        yield note("expert-server-rtt", f"Expert server {peer}: " + (f"reachable, average RTT {stats[1]} ms" if stats else
                    "reachable, RTT unparsed" if reachable else "ICMP reachability unverified"),
                    "A scoped link-local ping measures the transport without opening the worker's model sockets.",
                    shlex.join(cmd) if not reachable else "", "ok" if reachable else "warn")
 
-    if not options.evo_ssh or not options.evo_service:
-        yield note("evo-worker", "Evo listener and executable fingerprint unverified",
+    if not options.expert_server_ssh or not options.expert_server_service:
+        yield note("expert-server", "Expert server listener and executable fingerprint unverified",
                    "ICMP checks the peer rather than the worker. Supply an SSH target and user service to check both.",
-                   "python3 tools/ds4/doctor.py --evo-ssh <ssh-host> --evo-service <unit>")
+                   "python3 tools/ds4/doctor.py --expert-server-ssh <ssh-host> --expert-server-service <unit>")
         return
 
-    service = shlex.quote(options.evo_service)
+    service = shlex.quote(options.expert_server_service)
     remote = (f"set -eu; systemctl --user is-active --quiet {service}; "
               f"pid=$(systemctl --user show {service} -p MainPID --value); "
               'test "$pid" -gt 0; sha256sum "/proc/$pid/exe"; ss -H -lnt')
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
-           "-o", "ControlPath=none", "-o", "ConnectTimeout=3", "--", options.evo_ssh, remote]
+           "-o", "ControlPath=none", "-o", "ConnectTimeout=3", "--", options.expert_server_ssh, remote]
     probe = host.command(cmd, timeout=8)
     output = probe.stdout if probe and probe.returncode == 0 else ""
     fp = re.match(r"^([0-9a-f]{64})\s", output)
     listener_ports = {int(line.split()[3].rsplit(":",1)[1]) for line in output.splitlines()[1:]
                       if len(line.split()) > 3 and line.split()[3].rsplit(":",1)[-1].isdigit()}
     missing = {port for _, port in endpoints} - listener_ports
-    matches = fp and (not options.evo_sha256 or fp[1] == options.evo_sha256.lower())
+    matches = fp and (not options.expert_server_sha256 or fp[1] == options.expert_server_sha256.lower())
     state = ("fingerprint unavailable" if not fp else f"SHA-256 {fp[1]}")
     if fp and not matches:
         state += ", differs from expected"
     if missing:
         state += f", unverified listener ports {', '.join(map(str, sorted(missing)))}"
-    yield note("evo-worker", f"{options.evo_service}: {state}",
+    yield note("expert-server", f"{options.expert_server_service}: {state}",
                "Compare the running executable and the configured ports with the validated worker.",
                shlex.join(cmd) if not matches or missing else "", "ok" if matches and not missing else "warn")
 
@@ -289,7 +295,7 @@ def inspect(host, env, options, platform=sys.platform):
         checks.append(driver_check(host))
         checks.extend(pcie_checks(host, options))
         checks.extend(storage_check(host, options))
-        checks.extend(evo_checks(host, env, options))
+        checks.extend(expert_server_checks(host, env, options))
     return checks
 
 
@@ -316,10 +322,10 @@ def main(argv=None):
     parser.add_argument("--observe-pcie", action="store_true", help="sample existing GPU load and PCIe state")
     parser.add_argument("--repository", type=Path, default=root_directory(), help=argparse.SUPPRESS)
     parser.add_argument("--expected-extra-gib", type=float, default=1)
-    parser.add_argument("--evo-interface", help="scope for unscoped link-local Evo addresses")
-    parser.add_argument("--evo-ssh", help="known SSH destination for a read-only worker query")
-    parser.add_argument("--evo-service", help="remote systemd user service for the Evo worker")
-    parser.add_argument("--evo-sha256", help="expected running Evo executable SHA-256")
+    parser.add_argument("--expert-server-interface", "--evo-interface", help="scope for unscoped link-local expert server addresses")
+    parser.add_argument("--expert-server-ssh", "--evo-ssh", help="known SSH destination for a read-only worker query")
+    parser.add_argument("--expert-server-service", "--evo-service", help="remote systemd user service for the expert server")
+    parser.add_argument("--expert-server-sha256", "--evo-sha256", help="expected running expert server executable SHA-256")
     parser.add_argument("--json", action="store_true", help="return structured findings")
     parser.add_argument("--startup", action="store_true", help=argparse.SUPPRESS)
     opts = parser.parse_args(argv)
@@ -327,12 +333,12 @@ def main(argv=None):
         parser.error("buffer and disk allowances must be finite and non-negative")
     if opts.pid is not None and opts.pid < 1:
         parser.error("--pid must be positive")
-    if opts.evo_ssh and opts.evo_ssh.startswith("-"):
-        parser.error("--evo-ssh must be an SSH destination")
-    if opts.evo_service and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", opts.evo_service):
-        parser.error("--evo-service must be a systemd user unit name")
-    if opts.evo_sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}",opts.evo_sha256):
-        parser.error("--evo-sha256 must be a SHA-256 hash")
+    if opts.expert_server_ssh and opts.expert_server_ssh.startswith("-"):
+        parser.error("--expert-server-ssh must be an SSH destination")
+    if opts.expert_server_service and not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.@-]*", opts.expert_server_service):
+        parser.error("--expert-server-service must be a systemd user unit name")
+    if opts.expert_server_sha256 and not re.fullmatch(r"[0-9a-fA-F]{64}",opts.expert_server_sha256):
+        parser.error("--expert-server-sha256 must be a SHA-256 hash")
 
     env = dict(os.environ)
     cfg = {}

@@ -1,14 +1,14 @@
 #pragma once
 
-#include "ds4_usb4_finish_time.hpp"
-#include "ds4_usb4_prefill_transport.hpp"
+#include "ds4_expert_server_finish_time.hpp"
+#include "ds4_expert_server_prefill_transport.hpp"
 
 #include <algorithm>
 #include <array>
 #include <cstddef>
 #include <numeric>
 
-namespace maya::ds4::evo_prefill {
+namespace maya::ds4::expert_server_prefill {
 
 inline bool pack(Work& out, const std::vector<int>& bounds, const int* vs,
                  int experts, std::span<const int> routes, std::span<const float> weights,
@@ -20,7 +20,7 @@ inline bool pack(Work& out, const std::vector<int>& bounds, const int* vs,
     struct Active {
         int original;
         uint32_t first;
-        std::vector<usb4::Worker::Pick> picks;
+        std::vector<expert_server::Worker::Pick> picks;
     };
     std::vector<Active> active;
     for (int r=0; r<input_rows; ++r) {
@@ -64,7 +64,7 @@ inline bool pack(Work& out, const std::vector<int>& bounds, const int* vs,
 // the 90th-percentile service cost and 20th-percentile overlap window as
 // limits on the shared frame model and the remaining copy budget.
 struct FinishTime {
-    int evo_us = 0;
+    int expert_server_us = 0;
     int gpu_us = 0;
 };
 
@@ -78,15 +78,15 @@ inline FinishTime predict_finish(const Work& work, int input_rows, int local_upl
         int(retained * double(shard_bytes) / policy.copy_bytes_per_us))};
     for (const auto& frame : work.frames) {
         const int rows = int(frame.input_rows.size());
-        std::array<uint32_t, frame_rows * usb4::picks_per_row> slots;
+        std::array<uint32_t, frame_rows * expert_server::picks_per_row> slots;
         auto end = std::transform(frame.picks.begin(), frame.picks.end(), slots.begin(),
                                   [](const auto& pick) { return pick.slot; });
         std::sort(slots.begin(), end);
         const int experts = int(std::unique(slots.begin(), end) - slots.begin());
-        const int modeled_us = usb4::finish_us(rows, int(frame.picks.size()), experts,
+        const int modeled_us = expert_server::finish_us(rows, int(frame.picks.size()), experts,
                                                 dimension * 2 * sizeof(float));
         // Keep a fixed part for each RPC even when its final frame is short.
-        time.evo_us += std::max(modeled_us, frame_floor_us * (rows + 4) / (frame_rows + 4));
+        time.expert_server_us += std::max(modeled_us, frame_floor_us * (rows + 4) / (frame_rows + 4));
     }
     return time;
 }
@@ -101,11 +101,11 @@ inline bool pack_balanced(Work& out, const std::vector<int>& bounds, const int* 
         out.admission = choice;
         if (!pack(out, bounds, vs, experts, routes, weights, rows, pick_stride, max_picks)) return false;
         time = predict_finish(out, rows, local_uploads, shard_bytes, policy);
-        if (time.evo_us <= time.gpu_us) return true;
+        if (time.expert_server_us <= time.gpu_us) return true;
         // The admission order is stable. Drop a proportional suffix and
         // verify the new packed frames before publishing their skip mask.
         const size_t keep = std::min(choice.accepted.size() - 1,
-            choice.accepted.size() * size_t(std::max(0, time.gpu_us)) / size_t(time.evo_us));
+            choice.accepted.size() * size_t(std::max(0, time.gpu_us)) / size_t(time.expert_server_us));
         while (choice.accepted.size() > keep) {
             choice.row_bound -= choice.accepted.back().rows;
             choice.accepted.pop_back();
@@ -131,4 +131,4 @@ __global__ static void add_rows(float* dest, const float* compact, RowList rows)
 }
 #endif
 
-}  // namespace maya::ds4::evo_prefill
+}  // namespace maya::ds4::expert_server_prefill
