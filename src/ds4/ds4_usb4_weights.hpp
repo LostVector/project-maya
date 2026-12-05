@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <stdexcept>
+#include <span>
 
 namespace maya::ds4::usb4 {
 
@@ -40,9 +41,13 @@ public:
             throw std::runtime_error("could not initialize the weight digest");
     }
 
-    void add(const std::vector<uint8_t>& bytes) {
+    void add(std::span<const uint8_t> bytes) {
         if (EVP_DigestUpdate(context_.get(), bytes.data(), bytes.size()) != 1)
             throw std::runtime_error("could not update the weight digest");
+    }
+
+    void add(std::string_view text) {
+        add(std::span(reinterpret_cast<const uint8_t*>(text.data()), text.size()));
     }
 
     std::string finish() {

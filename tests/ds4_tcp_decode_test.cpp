@@ -199,6 +199,31 @@ sockaddr_in6 listen_loopback(wire::Socket& listener) {
     return endpoint;
 }
 
+void exercise_exl3_handshake() {
+    const std::array modes{
+        std::pair{'K', wire::exl3_decode_mode},
+        std::pair{'P', wire::exl3_prefill_mode},
+    };
+    for (const auto [legacy, exl3] : modes) {
+        for (const char reply : {legacy, exl3}) {
+            wire::Socket listener;
+            const auto endpoint = listen_loopback(listener);
+            wire::Manifest manifest;
+            manifest.digest = std::string(64, 'a');
+            auto server = std::async(std::launch::async, [&] {
+                expect(listener.ready(POLLIN, wire::Clock::now() + 1s), "EXL3 fixture accept deadline");
+                wire::Socket stream(accept4(listener.get(), nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK));
+                expect(stream.get() >= 0 && wire::accept_placement(stream, manifest.digest, reply),
+                       "the mock worker acknowledges the requested placement");
+            });
+            wire::Worker worker;
+            expect(worker.open_endpoint(endpoint, manifest, 12000us, exl3) == (reply == exl3),
+                   "EXL3 must refuse the old quant format acknowledgement");
+            server.get();
+        }
+    }
+}
+
 void exercise_reconnect() {
     wire::Socket listener;
     const auto endpoint = listen_loopback(listener);
@@ -323,6 +348,7 @@ int main() {
         exercise_tp1_decode_balance();
         exercise_tp1_prefill_finish();
         exercise_reconnect();
+        exercise_exl3_handshake();
         exercise_flapping();
         exercise_newest_connection();
         for (auto fault : {Fault::none, Fault::disconnect, Fault::wrong_sequence, Fault::nonfinite, Fault::send_failure})

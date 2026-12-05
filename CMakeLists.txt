@@ -814,7 +814,7 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
                                           src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_kernels.cu
                                           src/ds4/ds4_lane_parity.cpp src/ds4/ds4_host_ar.cpp)
       target_include_directories(maya-ds4-tcp-worker PRIVATE ${_maya_gpu_include_directories} third_party/ggml)
-      target_link_libraries(maya-ds4-tcp-worker PRIVATE maya_kernels_cpu maya_mmq
+      target_link_libraries(maya-ds4-tcp-worker PRIVATE maya_kernels maya_kernels_cpu maya_mmq
                                                        ${_maya_gpu_runtime_target} OpenSSL::Crypto Threads::Threads)
     endif()
     if(DS4_CUDA_PEER_AR AND NOT MAYA_ENABLE_HIP)
