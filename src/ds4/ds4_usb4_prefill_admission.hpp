@@ -27,6 +27,8 @@ struct Policy {
     int max_remote_job_us = 4000;
     int staging_us = 3500;
     double copy_bytes_per_us = 14340.;
+    int frame_floor_us = 0;
+    int overlap_ceiling_us = 0;
 };
 
 inline Admission admit(std::span<const EligibleExpert> candidates,
