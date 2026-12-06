@@ -139,6 +139,18 @@ class DoctorTests(unittest.TestCase):
         self.options.expert_server_sha256="b"*64
         self.assertEqual(self.findings()["expert-server"].status,"warn")
 
+    def test_expert_server_ping_uses_the_configured_interface(self):
+        pinged=[]
+        self.options.expert_server_interface=None
+        self.env.update(MAYA_DS4_EXPERT_SERVER_PEER="fe80::1")
+        self.host.run=lambda args,**_:(pinged.append(args[-1]),subprocess.CompletedProcess(args,1,"",""))[1]
+        self.findings()
+        self.assertEqual(pinged,["fe80::1%thunderbolt0"])
+        pinged.clear()
+        self.env["MAYA_DS4_EXPERT_SERVER_INTERFACE"]="enp5s0"
+        self.findings()
+        self.assertEqual(pinged,["fe80::1%enp5s0"])
+
     def test_expert_server_unreachable_retains_read_only_fix(self):
         self.env["MAYA_DS4_EXPERT_SERVER_PEER"]="192.0.2.42"
         self.host.run=lambda args,**_:subprocess.CompletedProcess(args,1,"","")

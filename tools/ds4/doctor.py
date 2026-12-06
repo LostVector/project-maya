@@ -245,8 +245,10 @@ def expert_server_checks(host, env, options):
                  if peer and not peer.startswith("-") and 0 < port <= 65535]
     if not endpoints or options.startup:
         return
-    targets = {peer if "%" in peer or not options.expert_server_interface or not peer.lower().startswith("fe80:")
-               else f"{peer}%{options.expert_server_interface}" for peer, _ in endpoints}
+    # the lead scopes link-local peers to MAYA_DS4_EXPERT_SERVER_INTERFACE, thunderbolt0 by default
+    link = options.expert_server_interface or expert_server_assignment(env, "INTERFACE") or "thunderbolt0"
+    targets = {peer if "%" in peer or not peer.lower().startswith("fe80:") else f"{peer}%{link}"
+               for peer, _ in endpoints}
     for peer in sorted(targets):
         cmd = ["ping", "-n", "-c", "3", "-W", "0.5", "--", peer]
         result = host.command(cmd, timeout=4)
@@ -322,7 +324,8 @@ def main(argv=None):
     parser.add_argument("--observe-pcie", action="store_true", help="sample existing GPU load and PCIe state")
     parser.add_argument("--repository", type=Path, default=root_directory(), help=argparse.SUPPRESS)
     parser.add_argument("--expected-extra-gib", type=float, default=1)
-    parser.add_argument("--expert-server-interface", "--evo-interface", help="scope for unscoped link-local expert server addresses")
+    parser.add_argument("--expert-server-interface", "--evo-interface", help="scope for unscoped link-local expert server addresses (default: the config's "
+                        "MAYA_DS4_EXPERT_SERVER_INTERFACE, else thunderbolt0)")
     parser.add_argument("--expert-server-ssh", "--evo-ssh", help="known SSH destination for a read-only worker query")
     parser.add_argument("--expert-server-service", "--evo-service", help="remote systemd user service for the expert server")
     parser.add_argument("--expert-server-sha256", "--evo-sha256", help="expected running expert server executable SHA-256")

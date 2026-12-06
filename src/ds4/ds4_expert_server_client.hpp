@@ -31,6 +31,7 @@
 #include <vector>
 
 #include "ds4_expert_server_env.hpp"
+#include "ds4_expert_server_link.hpp"
 #include "ds4_expert_server_metrics.hpp"
 
 namespace maya::ds4::expert_server {
@@ -204,6 +205,12 @@ public:
         sockaddr_in6 target{};
         Manifest manifest;
         if (!peer || !port || !map || !address(target, peer, port) || !manifest.read(map)) return false;
+        const char* link = env("MAYA_DS4_EXPERT_SERVER_INTERFACE");
+        if (link && !valid_interface(link)) {
+            std::fprintf(stderr, "ds4: MAYA_DS4_EXPERT_SERVER_INTERFACE is not an interface name\n");
+            return false;
+        }
+        interface_ = link ? link : default_interface;
         long timeout = is_prefill(mode) ? 24000 : 12000;
         if (const char* configured = env(timeout_option)) {
             char* tail = nullptr;
@@ -221,7 +228,7 @@ public:
         timeout_ = timeout;
         mode_ = mode;
         observe("startup-handshake");
-        if (link_ready()) socket_ = connect_stream(target_, manifest_.digest, mode_);
+        if (link_ready()) socket_ = connect_stream(target_, interface_, manifest_.digest, mode_);
         if (!available()) schedule_retry();
         if (metrics_) metrics_->connected.store(available(), std::memory_order_relaxed);
         observe(available() ? "idle" : "backoff");
@@ -253,7 +260,7 @@ public:
         }
         if (!link_ready() || Clock::now() < retry_after_) return;
         try {
-            reconnect_ = std::async(std::launch::async, connect_stream, target_, manifest_.digest, mode_);
+            reconnect_ = std::async(std::launch::async, connect_stream, target_, interface_, manifest_.digest, mode_);
             observe("reconnect");
         } catch (const std::system_error&) {
             schedule_retry();
@@ -323,9 +330,9 @@ public:
     }
 
 private:
-    static Socket connect_stream(sockaddr_in6 target, const std::string& digest, char mode) {
+    static Socket connect_stream(sockaddr_in6 target, std::string link, const std::string& digest, char mode) {
         if (IN6_IS_ADDR_LINKLOCAL(&target.sin6_addr)) {
-            target.sin6_scope_id = if_nametoindex("thunderbolt0");
+            target.sin6_scope_id = if_nametoindex(link.c_str());
             if (!target.sin6_scope_id) return Socket{};
         }
         Socket stream(socket(AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, IPPROTO_TCP));
@@ -353,10 +360,11 @@ private:
         const auto now = Clock::now();
         if (now < next_link_probe_) return carrier_;
         next_link_probe_ = now + std::chrono::milliseconds(100);
-        const unsigned index = if_nametoindex("thunderbolt0");
+        const unsigned index = if_nametoindex(interface_.c_str());
         bool carrier = index != 0;
         if (carrier) {
-            Socket status(::open("/sys/class/net/thunderbolt0/carrier", O_RDONLY | O_CLOEXEC));
+            const std::string path = "/sys/class/net/" + interface_ + "/carrier";
+            Socket status(::open(path.c_str(), O_RDONLY | O_CLOEXEC));
             char up = 0;
             if (status.get() >= 0) carrier = ::read(status.get(), &up, 1) == 1 && up == '1';
         }
@@ -421,6 +429,7 @@ private:
     sockaddr_in6 target_{};
     std::future<Socket> reconnect_;
     Clock::time_point retry_after_{}, next_link_probe_{};
+    std::string interface_ = default_interface;
     unsigned link_index_ = 0;
     bool carrier_ = false;
     std::chrono::milliseconds backoff_{initial_backoff};
