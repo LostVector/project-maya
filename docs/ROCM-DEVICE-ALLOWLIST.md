@@ -42,7 +42,7 @@ On a three-R9700 system with an integrated GPU, a matched DeepSeek V4.1
 Flash Q4 XL replay used the same experimental AMDGPU build in both arms.
 The device allowlist eliminated integrated-GPU page-table writes in
 the trace, and all eight outputs and expert placement matched. The
-longest inference queue pause was 2.89 s with the ROCr mask alone and
-82 ms with the allowlist. Startup and teardown still had multi-second
+longest inference queue pause was much shorter with the allowlist than
+with the ROCr mask alone. Startup and teardown still had multi-second
 pauses on the discrete GPUs. The comparison covers one replay per arm
 on that driver.
