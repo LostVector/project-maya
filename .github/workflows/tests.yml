@@ -51,3 +51,5 @@ jobs:
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s serve -p "test_*.py" -t .'
       - name: Installer and tools tests
         run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools -p "test_*.py"'
+      - name: DeepSeek tools tests
+        run: '"$RUNNER_TEMP/venv/bin/python" -m unittest discover -s tools/ds4 -p "test_*.py"'
