@@ -281,6 +281,12 @@ link-local address and the same map on each endpoint. Follow the
 [expert server setup](DS4-EXPERT-SERVER.md) for build and weight integrity
 checks.
 
+On the Evo, pin the GPU's amdgpu power level to `high` with the boot unit
+in [GPU clocks](DS4-EXPERT-SERVER.md#gpu-clocks). Under `auto` decode was
+4–5% slower per step. Check it after every Evo reboot or GPU reset; the
+expert server logs `GPU power level: high` at startup, and the doctor's
+`--expert-server-ssh` query warns on any other level.
+
 Set these values in the serving engine's environment. Substitute the
 worker address and local paths for the map and state files.
 

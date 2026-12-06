@@ -92,6 +92,51 @@ wrong sequence IDs, nonfinite results, reconnect, and a superseded
 idle reader. With OpenSSL Crypto available, run `ds4_expert_server_weights_test`
 to check segmented weight loading and integrity validation.
 
+## GPU clocks
+
+Pin the expert server's GPU to its high power level. Under the amdgpu
+default, `auto`, a Strix Halo iGPU drops to about 600 MHz whenever it is
+idle for a few milliseconds, and decode leaves gaps like that between
+frames. Server traces of the local R4 profile showed each frame after
+3 ms or more of idle taking about 2.3 times as long as a warm one (for one
+row and one pick, 470 µs instead of 182 µs). In two alternating A/B pairs,
+`high` cut server p95 by about 35%, made decode 4–5% faster per step and
+left prefill unchanged. On that host idle GPU power rose from 4.2 W to 6.6 W.
+
+Set it for the running session as root:
+
+```sh
+for f in /sys/bus/pci/drivers/amdgpu/*/power_dpm_force_performance_level; do
+  echo high > "$f"
+done
+```
+
+The setting reverts to `auto` on reboot and on a GPU reset. To apply it at
+boot, install a root oneshot unit such as
+`/etc/systemd/system/maya-amdgpu-dpm-high.service`:
+
+```ini
+[Unit]
+Description=Pin amdgpu DPM to high for the Maya expert server
+After=systemd-modules-load.service
+Before=multi-user.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c 'for f in /sys/bus/pci/drivers/amdgpu/*/power_dpm_force_performance_level; do echo high > "$f"; done'
+ExecStop=/bin/sh -c 'for f in /sys/bus/pci/drivers/amdgpu/*/power_dpm_force_performance_level; do echo auto > "$f"; done'
+
+[Install]
+WantedBy=multi-user.target
+```
+
+Then run `sudo systemctl enable --now maya-amdgpu-dpm-high.service`. The
+expert server prints `GPU power level: high` at startup, or a warning
+with the current level. `python3 tools/ds4/doctor.py --expert-server-ssh HOST
+--expert-server-service UNIT` reports the level of every amdgpu device on
+the server and gives the command to fix it.
+
 ## Experimental prefill server
 
 The same export format can be used for prefill. Start the expert server on

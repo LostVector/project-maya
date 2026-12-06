@@ -131,10 +131,20 @@ class DoctorTests(unittest.TestCase):
             self.assertIn("StrictHostKeyChecking=yes",args)
             return subprocess.CompletedProcess(args,0,sha+" /proc/10/exe\n"
                                               "LISTEN 0 8 [::]:45782 [::]:*\n"
-                                              "LISTEN 0 8 [::]:45821 [::]:*\n","")
+                                              "LISTEN 0 8 [::]:45821 [::]:*\n"
+                                              f"amdgpu-dpm /sys/bus/pci/drivers/amdgpu/0000:c5:00.0 {level[0]}\n","")
+        level=["high"]
         self.host.run=run
         matches=self.findings()
         self.assertEqual(matches["expert-server"].status,"ok")
+        self.assertEqual(matches["expert-server-gpu-power"].status,"ok")
+        level[0]="auto"
+        power=self.findings()["expert-server-gpu-power"]
+        self.assertEqual(power.status,"warn")
+        self.assertIn("0000:c5:00.0=auto",power.finding)
+        self.assertIn("echo high | sudo tee /sys/bus/pci/drivers/amdgpu/0000:c5:00.0/power_dpm_force_performance_level",power.fix)
+        self.assertTrue(power.fix.startswith("ssh expert_server "))
+        level[0]="high"
         self.assertIn("0.2 ms",matches["expert-server-rtt"].finding)
         self.options.expert_server_sha256="b"*64
         self.assertEqual(self.findings()["expert-server"].status,"warn")

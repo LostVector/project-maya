@@ -268,7 +268,9 @@ def expert_server_checks(host, env, options):
     service = shlex.quote(options.expert_server_service)
     remote = (f"set -eu; systemctl --user is-active --quiet {service}; "
               f"pid=$(systemctl --user show {service} -p MainPID --value); "
-              'test "$pid" -gt 0; sha256sum "/proc/$pid/exe"; ss -H -lnt')
+              'test "$pid" -gt 0; sha256sum "/proc/$pid/exe"; ss -H -lnt; '
+              'for f in /sys/bus/pci/drivers/amdgpu/*/power_dpm_force_performance_level; do '
+              'if [ -r "$f" ]; then echo "amdgpu-dpm ${f%/*} $(cat "$f")"; fi; done')
     cmd = ["ssh", "-o", "BatchMode=yes", "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no",
            "-o", "ControlPath=none", "-o", "ConnectTimeout=3", "--", options.expert_server_ssh, remote]
     probe = host.command(cmd, timeout=8)
@@ -286,6 +288,22 @@ def expert_server_checks(host, env, options):
     yield note("expert-server", f"{options.expert_server_service}: {state}",
                "Compare the running executable and the configured ports with the validated worker.",
                shlex.join(cmd) if not matches or missing else "", "ok" if matches and not missing else "warn")
+    if not output:
+        return
+    levels = [line.split()[1:3] for line in output.splitlines()
+              if line.startswith("amdgpu-dpm ") and len(line.split()) == 3]
+    slow = [(path, level) for path, level in levels if level != "high"]
+    why = ("Under auto the server's GPU drops to its idle clock between decode frames; frames after a few "
+           "milliseconds of idle took about 2.3x as long, and pinning it to high made decode 4-5% faster.")
+    if not levels:
+        yield note("expert-server-gpu-power", "Expert server GPU power level unverified", why, status="warn")
+    elif slow:
+        fix = "; ".join(f"echo high | sudo tee {path}/power_dpm_force_performance_level" for path, _ in slow)
+        yield note("expert-server-gpu-power", "Expert server GPU power level " +
+                   ", ".join(f"{path.rsplit('/', 1)[-1]}={level}" for path, level in slow), why,
+                   f"ssh {shlex.quote(options.expert_server_ssh)} {shlex.quote(fix)}", "warn")
+    else:
+        yield note("expert-server-gpu-power", "Expert server GPU power level high", why)
 
 
 def inspect(host, env, options, platform=sys.platform):

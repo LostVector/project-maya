@@ -7,6 +7,8 @@
 #include "ds4_expert_server_exl3.hpp"
 #include "maya/kernels/cpu/exl3_ref.hpp"
 
+#include <cctype>
+#include <fstream>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -17,6 +19,27 @@ namespace gg = maya::ds4::gguf;
 namespace wire = maya::ds4::expert_server;
 namespace x3 = maya::kernels::exl3;
 namespace cpu = maya::kernels::cpu;
+
+// Under "auto" a Strix Halo iGPU drops to its idle clock between decode
+// frames, and a frame after a few milliseconds of idle took about 2.3x as
+// long. Report the device's amdgpu power level at startup.
+void report_power_level() {
+    int device = 0;
+    char bus[32]{};
+    if (hipGetDevice(&device) != hipSuccess || hipDeviceGetPCIBusId(bus, sizeof bus, device) != hipSuccess) {
+        (void) hipGetLastError();
+        return;
+    }
+    for (char& c : bus) c = char(std::tolower(static_cast<unsigned char>(c)));
+    std::ifstream file(std::string("/sys/bus/pci/devices/") + bus + "/power_dpm_force_performance_level");
+    std::string level;
+    if (!(file >> level)) return;
+    if (level == "high")
+        std::fprintf(stderr, "GPU power level: high\n");
+    else
+        std::fprintf(stderr, "warning: GPU %s power level is %s; decode frames after idle run slower. "
+                     "Set it to high (docs/DS4-EXPERT-SERVER.md#gpu-clocks)\n", bus, level.c_str());
+}
 using namespace std::chrono_literals;
 
 void check(cudaError_t result) {
@@ -362,6 +385,7 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
             std::vector<wire::WeightSegment>{{weights, {}}};
         experts.load(segments, map);
     }
+    report_power_level();
     // A prefill-only listener never uses the decode staging buffers.
     std::unique_ptr<PinnedIo> pinned;
     const char* pinned_option = wire::env("MAYA_DS4_EXPERT_SERVER_PINNED_IO");
