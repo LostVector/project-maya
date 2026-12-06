@@ -133,6 +133,14 @@ host activation buffer per active chunk when possible. Set
 `MAYA_DS4_EXPERT_SERVER_PP_TRACE=1` to record the staging and join timings.
 Both wire directions use FP32.
 
+On the server, set `MAYA_DS4_EXPERT_SERVER_PINNED_IO=1` to receive decode
+requests and send replies through one page-locked host buffer pair
+instead of pageable memory. The server then logs
+`Decode staging: pinned_io=1`. It applies to a decode-only server and to
+the decode listener of a `--prefill-port` server. Prefill sessions keep
+their own pageable buffers. A `--prefill` server ignores the setting. The
+old name `MAYA_DS4_USB4_WORKER_PINNED_IO` still works.
+
 On the lead, `MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=3` splits MXFP4 decode
 steps of 1–5 rows between the CPU lane and the expert server instead of
 sending every held pick. For each step it picks the rows, experts and
