@@ -162,6 +162,13 @@ is configured. Verify routing and model quality for each serving
 profile. See [local R9700 settings](LOCAL-R9700-SETTINGS.md) for the
 RDNA4 lead profile tested with the shared expert server.
 
+With `MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1`, set `MAYA_DS4_EXPERT_SERVER_PP_FILL=1`
+to grow the trimmed set back to the longest admission prefix whose
+predicted finish still fits. The proportional trim alone can stop well
+short because each frame has a fixed modelled cost. The lead logs the
+result in `EXPERT_SERVER_PP_BALANCE` lines when
+`MAYA_DS4_EXPERT_SERVER_PP_TRACE=1` is set.
+
 ## Other links
 
 Both sides use IPv6 link-local addresses only, so the server is never

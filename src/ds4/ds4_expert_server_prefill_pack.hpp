@@ -95,24 +95,59 @@ inline bool pack_balanced(Work& out, const std::vector<int>& bounds, const int* 
                           int experts, std::span<const int> routes, std::span<const float> weights,
                           int rows, int pick_stride, int max_picks, int local_uploads,
                           std::uint64_t shard_bytes, const Policy& policy, FinishTime& time) {
-    auto choice = std::move(out.admission);
-    while (choice.accepted.size() >= 2) {
-        out = {};
-        out.admission = choice;
-        if (!pack(out, bounds, vs, experts, routes, weights, rows, pick_stride, max_picks)) return false;
-        time = predict_finish(out, rows, local_uploads, shard_bytes, policy);
-        if (time.expert_server_us <= time.gpu_us) return true;
-        // The admission order is stable. Drop a proportional suffix and
-        // verify the new packed frames before publishing their skip mask.
-        const size_t keep = std::min(choice.accepted.size() - 1,
-            choice.accepted.size() * size_t(std::max(0, time.gpu_us)) / size_t(time.expert_server_us));
-        while (choice.accepted.size() > keep) {
-            choice.row_bound -= choice.accepted.back().rows;
-            choice.accepted.pop_back();
+    const auto admitted = std::move(out.admission);
+    // Pack the first `count` admitted experts. -1: the routes disagree; 1: it fits; 0: it does not.
+    const auto attempt = [&](std::size_t count, Work& work, FinishTime& finish) {
+        work = {};
+        work.admission.accepted.assign(admitted.accepted.begin(), admitted.accepted.begin() + count);
+        for (const auto& expert : work.admission.accepted) work.admission.row_bound += expert.rows;
+        work.admission.avoided_bytes_per_rank = count * shard_bytes;
+        if (!pack(work, bounds, vs, experts, routes, weights, rows, pick_stride, max_picks)) return -1;
+        finish = predict_finish(work, rows, local_uploads, shard_bytes, policy);
+        return finish.expert_server_us <= finish.gpu_us ? 1 : 0;
+    };
+    // The admission order is stable. Drop a proportional suffix until the
+    // packed frames fit, verifying each candidate before publishing its skip mask.
+    std::size_t count = admitted.accepted.size(), fits = 0, misses = count + 1;
+    Work best;
+    FinishTime best_time;
+    while (count >= 2) {
+        Work work;
+        FinishTime finish;
+        const int result = attempt(count, work, finish);
+        if (result < 0) return false;
+        time = finish;
+        if (result) {
+            fits = count;
+            best = std::move(work);
+            best_time = finish;
+            break;
         }
-        choice.avoided_bytes_per_rank = choice.accepted.size() * shard_bytes;
+        misses = count;
+        count = std::min(count - 1, count * std::size_t(std::max(0, finish.gpu_us)) / std::size_t(finish.expert_server_us));
     }
-    out = {};
+    if (!fits) {
+        out = {};
+        return true;
+    }
+    // The proportional step can overshoot: search the dropped part for the
+    // longest prefix that still fits.
+    while (policy.fill && misses - fits > 1) {
+        const std::size_t middle = fits + (misses - fits) / 2;
+        Work work;
+        FinishTime finish;
+        const int result = attempt(middle, work, finish);
+        if (result < 0) return false;
+        if (result) {
+            fits = middle;
+            best = std::move(work);
+            best_time = finish;
+        } else {
+            misses = middle;
+        }
+    }
+    out = std::move(best);
+    time = best_time;
     return true;
 }
 

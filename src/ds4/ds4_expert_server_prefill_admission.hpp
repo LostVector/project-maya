@@ -29,6 +29,9 @@ struct Policy {
     double copy_bytes_per_us = 14340.;
     int frame_floor_us = 0;
     int overlap_ceiling_us = 0;
+    // pack_balanced: after its proportional trim, grow back to the longest
+    // admission prefix whose predicted finish still fits.
+    bool fill = false;
 };
 
 inline Admission admit(std::span<const EligibleExpert> candidates,

@@ -50,6 +50,55 @@ void exercise_prefill_pack() {
            "inconsistent routing must leave all work local");
 }
 
+void exercise_prefill_fill() {
+    // One-row experts, one pick per row; the GPU window is fixed by the overlap ceiling.
+    using namespace maya::ds4::expert_server_prefill;
+    std::mt19937 random(1205);
+    for (int trial = 0; trial < 300; ++trial) {
+        const int count = 4 + int(random() % 120);
+        std::vector<int> bounds(count + 1), slots(count), routes(count);
+        std::vector<float> weights(count, .5f);
+        Admission admitted;
+        for (int v = 0; v < count; ++v) {
+            bounds[v + 1] = v + 1;
+            slots[v] = v;
+            routes[v] = v;
+            admitted.accepted.push_back({v, v, 1});
+            admitted.row_bound += 1;
+        }
+        Policy policy;
+        policy.frame_floor_us = 2000 + int(random() % 9000);
+        policy.overlap_ceiling_us = 8000 + int(random() % 60000);
+        const int uploads = count + 400;
+        const auto run = [&](bool fill, FinishTime& time) {
+            Policy chosen = policy;
+            chosen.fill = fill;
+            Work work;
+            work.admission = admitted;
+            expect(pack_balanced(work, bounds, slots.data(), count, routes, weights, count, 1, 1, uploads,
+                                 wire::expert_bytes, chosen, time), "balanced pack");
+            return work;
+        };
+        const auto fits = [&](std::size_t kept) {
+            Work work;
+            work.admission.accepted.assign(admitted.accepted.begin(), admitted.accepted.begin() + kept);
+            for (const auto& expert : work.admission.accepted) work.admission.row_bound += expert.rows;
+            expect(pack(work, bounds, slots.data(), count, routes, weights, count, 1, 1), "prefix pack");
+            const auto time = predict_finish(work, count, uploads, wire::expert_bytes, policy);
+            return time.expert_server_us <= time.gpu_us;
+        };
+        FinishTime trimmed_time, filled_time;
+        const auto trimmed = run(false, trimmed_time).admission.accepted.size();
+        const auto filled_work = run(true, filled_time);
+        const auto filled = filled_work.admission.accepted.size();
+        expect(filled >= trimmed, "fill never keeps fewer experts than the proportional trim");
+        if (!filled) continue;
+        expect(fits(filled) && filled_time.expert_server_us <= filled_time.gpu_us, "the filled prefix fits");
+        expect(filled == admitted.accepted.size() || !fits(filled + 1), "fill keeps the longest fitting prefix");
+        expect(filled_work.frames.size() && filled_work.skip.size(), "the filled prefix is packed");
+    }
+}
+
 void exercise_tp1_decode_balance() {
     const std::array picks{
         wire::Tp1DecodePick{10, 7, 0}, wire::Tp1DecodePick{10, 7, 1},
@@ -469,6 +518,7 @@ int main() {
         exercise_legacy_environment();
         exercise_peer_policy();
         exercise_prefill_pack();
+        exercise_prefill_fill();
         exercise_tp1_decode_balance();
         exercise_exact_decode_split();
         exercise_tp1_prefill_finish();

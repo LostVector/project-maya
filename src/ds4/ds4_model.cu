@@ -20566,7 +20566,12 @@ struct Model::Impl {
                             (mx_packed_expert(L0, expert, 0) && mx_packed_expert(L0, expert, 1))))
                             eligible.push_back({v, slot, count});
                     }
-                    const auto policy = expert_server_tp1 ? expert_server_prefill::tp1_prefill_policy() : expert_server_prefill::Policy{};
+                    static const bool fill_expert_server_prefill = [] {
+                        const char* option = expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_FILL");
+                        return option && std::strcmp(option, "1") == 0;
+                    }();
+                    auto policy = expert_server_tp1 ? expert_server_prefill::tp1_prefill_policy() : expert_server_prefill::Policy{};
+                    policy.fill = fill_expert_server_prefill;
                     server_job->work.admission = expert_server_prefill::admit(eligible, first_cancellable, local_uploads, unit(l), policy);
                     if (!server_job->work.admission.accepted.empty()) {
                         if (expert_server_cost_log) admission_us=trace_us();
