@@ -1,4 +1,5 @@
 #include "../src/ds4/ds4_expert_server_env.hpp"
+#include "../src/ds4/ds4_expert_server_link.hpp"
 #include "../src/ds4/ds4_expert_server_prefill_pack.hpp"
 #include "../src/ds4/ds4_expert_server_sessions.hpp"
 #include "../src/ds4/ds4_expert_server_tp1.hpp"
@@ -373,9 +374,43 @@ void exercise_legacy_environment() {
         ::unsetenv(name);
 }
 
+void exercise_peer_policy() {
+    const auto ip = [](const char* text) {
+        in6_addr address{};
+        expect(inet_pton(AF_INET6, text, &address) == 1, "test address");
+        return address;
+    };
+    wire::PeerPolicy cable;
+    expect(cable.problem().empty(), "default policy serves");
+    expect(cable.admits(ip("fe80::1"), "thunderbolt0") && cable.admits(ip("fe80::1"), "thunderbolt1"),
+           "default admits link-local peers on any Thunderbolt link");
+    expect(!cable.admits(ip("fe80::1"), "eth0"), "default rejects other interfaces");
+    expect(!cable.admits(ip("2001:db8::1"), "thunderbolt0"), "routable peers are never admitted");
+    expect(std::string_view(cable.shown_interface()) == "thunderbolt0", "default interface");
+
+    wire::PeerPolicy named;
+    expect(named.set_interface("thunderbolt1") && named.problem().empty(), "a named Thunderbolt link needs no list");
+    expect(named.admits(ip("fe80::1"), "thunderbolt1") && !named.admits(ip("fe80::1"), "thunderbolt0"),
+           "a named interface matches exactly");
+
+    wire::PeerPolicy ethernet;
+    expect(ethernet.set_interface("enp5s0") && !ethernet.problem().empty(), "Ethernet without an allowlist refuses");
+    expect(ethernet.allow("fe80::2") && ethernet.problem().empty(), "an allowlisted Ethernet link serves");
+    expect(ethernet.admits(ip("fe80::2"), "enp5s0"), "allowlisted peer admitted");
+    expect(!ethernet.admits(ip("fe80::3"), "enp5s0"), "other peers on the link rejected");
+    expect(!ethernet.admits(ip("fe80::2"), "thunderbolt0"), "allowlisted peer on another link rejected");
+
+    wire::PeerPolicy invalid;
+    for (const char* name : {"", ".", "..", "../etc", "a/b", "has space", "sixteen-chars-xx"})
+        expect(!invalid.set_interface(name), "unsafe interface name rejected");
+    for (const char* peer : {"192.0.2.1", "2001:db8::1", "fe80::1%eth0", "not-an-address"})
+        expect(!invalid.allow(peer), "only bare link-local peers can be allowlisted");
+}
+
 int main() {
     try {
         exercise_legacy_environment();
+        exercise_peer_policy();
         exercise_prefill_pack();
         exercise_tp1_decode_balance();
         exercise_tp1_prefill_finish();

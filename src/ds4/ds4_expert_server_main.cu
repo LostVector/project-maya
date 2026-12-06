@@ -248,7 +248,7 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
     }
 }
 
-bool from_thunderbolt(int fd, const sockaddr_in6& peer, const in6_addr& required_local) {
+bool admitted(int fd, const sockaddr_in6& peer, const in6_addr& required_local, const wire::PeerPolicy& policy) {
     if (peer.sin6_family != AF_INET6 || !IN6_IS_ADDR_LINKLOCAL(&peer.sin6_addr)) return false;
     sockaddr_in6 local{};
     socklen_t length = sizeof(local);
@@ -257,11 +257,11 @@ bool from_thunderbolt(int fd, const sockaddr_in6& peer, const in6_addr& required
         std::memcmp(&local.sin6_addr, &required_local, sizeof(required_local)) != 0) return false;
     const unsigned index = local.sin6_scope_id ? local.sin6_scope_id : peer.sin6_scope_id;
     char name[IF_NAMESIZE];
-    return index && if_indextoname(index, name) && std::string_view(name).starts_with("thunderbolt");
+    return index && if_indextoname(index, name) && policy.admits(peer.sin6_addr, name);
 }
 
 void accept_peers(std::stop_token stop, const wire::Socket& listener, const in6_addr& allowed_local,
-                  wire::Sessions& sessions) {
+                  const wire::PeerPolicy& policy, wire::Sessions& sessions) {
     try {
         while (!stop.stop_requested()) {
             pollfd endpoint{listener.get(), POLLIN, 0};
@@ -278,7 +278,7 @@ void accept_peers(std::stop_token stop, const wire::Socket& listener, const in6_
                 if (errno == EAGAIN || errno == EINTR || errno == ECONNABORTED) continue;
                 throw std::runtime_error(std::strerror(errno));
             }
-            if (length == sizeof(remote) && from_thunderbolt(peer.get(), remote, allowed_local) &&
+            if (length == sizeof(remote) && admitted(peer.get(), remote, allowed_local, policy) &&
                 wire::configure_tcp(peer.get()))
                 sessions.submit(std::move(peer));
         }
@@ -303,10 +303,11 @@ wire::Socket make_listener(sockaddr_in6 target) {
 }
 
 void serve(const char* bind, const char* port, const char* weights, const char* manifest,
-           bool prefill, bool segmented, const char* prefill_port, bool exl3) {
+           bool prefill, bool segmented, const char* prefill_port, bool exl3, const wire::PeerPolicy& policy) {
     sockaddr_in6 target{};
     if (!wire::address(target, bind, port))
-        throw std::runtime_error("expected a link-local IPv6 address on thunderbolt0 and a valid port");
+        throw std::runtime_error(std::string("expected a link-local IPv6 address on ") + policy.shown_interface() +
+                                 " and a valid port");
     sockaddr_in6 prefill_target{};
     if (prefill_port && (!wire::address(prefill_target, bind, prefill_port) ||
                          prefill_target.sin6_port == target.sin6_port))
@@ -350,7 +351,7 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
     std::jthread prefill_acceptor;
     if (prefill_port) {
         prefill_acceptor = std::jthread([&](std::stop_token stop) {
-            accept_peers(stop, prefill_listener, allowed_local, prefill_sessions);
+            accept_peers(stop, prefill_listener, allowed_local, policy, prefill_sessions);
         });
         prefill_consumer = std::jthread([&] {
             const auto result = hipSetDevice(device);
@@ -360,11 +361,11 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
                 serve_peer(*peer, experts, map, true, &shared_compute);
         });
         check(prefill_device.get_future().get());
-        std::fprintf(stderr, "Prefill ready on [%s%%thunderbolt0]:%s\n", bind, prefill_port);
+        std::fprintf(stderr, "Prefill ready on [%s%%%s]:%s\n", bind, policy.shown_interface(), prefill_port);
     }
     wire::Sessions sessions;
-    std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, allowed_local, sessions); });
-    std::fprintf(stderr, "Ready on [%s%%thunderbolt0]:%s\n", bind, port);
+    std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, allowed_local, policy, sessions); });
+    std::fprintf(stderr, "Ready on [%s%%%s]:%s\n", bind, policy.shown_interface(), port);
     while (auto peer = sessions.next())
         serve_peer(*peer, experts, map, prefill, prefill_port ? &shared_compute : nullptr);
     throw std::runtime_error("TCP accept loop stopped");
@@ -480,25 +481,36 @@ int main(int argc, char** argv) {
     }
     bool prefill = false, segmented = false, exl3 = false;
     const char* prefill_port = nullptr;
-    bool valid = argc >= 5 && argc <= 8;
+    wire::PeerPolicy policy;
+    bool interface_set = false;
+    bool valid = argc >= 5;
     for (int i = 5; i < argc && valid; ++i) {
         if (std::strcmp(argv[i], "--prefill") == 0 && !prefill) prefill = true;
         else if (std::strcmp(argv[i], "--segments") == 0 && !segmented) segmented = true;
         else if (std::strcmp(argv[i], "--exl3") == 0 && !exl3) exl3 = true;
         else if (std::strcmp(argv[i], "--prefill-port") == 0 && !prefill_port && i + 1 < argc)
             prefill_port = argv[++i];
+        else if (std::strcmp(argv[i], "--interface") == 0 && !interface_set && i + 1 < argc)
+            valid = interface_set = policy.set_interface(argv[++i]);
+        else if (std::strcmp(argv[i], "--allow-peer") == 0 && i + 1 < argc)
+            valid = policy.allow(argv[++i]);
         else valid = false;
     }
     if (!valid || (prefill && prefill_port) || (exl3 && segmented)) {
         std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights-or-list> <expert-map> "
                              "[--prefill | --prefill-port port] [--segments | --exl3]\n"
+                             "       [--interface name] [--allow-peer link-local-ipv6]...\n"
                              "       %s --exl3-map <native-index-dir> <selection-tsv>\n"
                              "       %s --check-exl3|--reference-exl3 <native-index-dir> <expert-map>\n",
                      argv[0], argv[0], argv[0]);
         return 2;
     }
+    if (const auto problem = policy.problem(); !problem.empty()) {
+        std::fprintf(stderr, "maya-expert-server: %s\n", problem.c_str());
+        return 2;
+    }
     try {
-        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port, exl3);
+        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port, exl3, policy);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "maya-expert-server: %s\n", error.what());

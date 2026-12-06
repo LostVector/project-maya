@@ -16,10 +16,11 @@ can finish the same decode step if the connection fails.
 This opt-in path targets the DeepSeek V4.1 Flash 1017 MXFP4 expert
 geometry and a tensor-parallel Linux ROCm lead. The tested server
 was Strix Halo `gfx1151`. The transport requires little-endian
-hosts and a trusted direct USB4 link: both sides use `thunderbolt0`,
-and the server accepts peers only on a `thunderbolt*` interface. The model
+hosts and a trusted direct link. By default that is USB4: both sides
+use `thunderbolt0`, and the server accepts peers on any `thunderbolt*`
+interface. See [Other links](#other-links) for Ethernet. The model
 and prompt stay on the lead. Routed activations and metadata cross
-the cable without encryption.
+the link without encryption or authentication.
 
 ## Build and prepare the pack
 
@@ -54,7 +55,8 @@ uses that digest in the connection handshake.
 
 Use the server's IPv6 link-local address without the scope suffix as
 the first argument. The expert server and lead both resolve the scope from
-their local `thunderbolt0` interface.
+their local `thunderbolt0` interface unless another link is configured
+([Other links](#other-links)).
 
 ```sh
 build-worker/maya-expert-server fe80::1234 45581 /path/to/experts.bin /path/to/experts.map
@@ -139,3 +141,27 @@ local copy window. Both settings apply only when the prefill endpoint
 is configured. Verify routing and model quality for each serving
 profile. See [local R9700 settings](LOCAL-R9700-SETTINGS.md) for the
 RDNA4 lead profile tested with the shared expert server.
+
+## Other links
+
+Both sides use IPv6 link-local addresses only, so the server is never
+reachable through a router. To use a link other than `thunderbolt0`:
+
+- On the lead, set `MAYA_DS4_EXPERT_SERVER_INTERFACE` to the interface
+  name (for example `enp5s0`). It applies to the decode and prefill
+  connections and to the carrier check before each reconnect.
+- On the server, add `--interface enp5s0`. A named interface is matched
+  exactly. An interface that is not `thunderbolt*` may be shared with
+  other hosts, so the server refuses to start unless it also gets at
+  least one `--allow-peer` with the lead's link-local address:
+
+```sh
+build-worker/maya-expert-server fe80::1234 45782 /path/to/weights.segments \
+  /path/to/lead-map.tsv --segments --interface enp5s0 --allow-peer fe80::abcd
+```
+
+`--allow-peer` may be repeated. It is an address filter, not
+authentication: any host on the same segment that can claim the lead's
+link-local address can still connect. Use a direct cable or a segment
+you trust. `python3 tools/ds4/doctor.py` pings link-local peers on the
+same interface the lead uses.
