@@ -365,12 +365,16 @@ void exercise_legacy_environment() {
     ::setenv("MAYA_DS4_USB4_MAP", "decode.tsv", 1);
     ::setenv("MAYA_DS4_EVO_PP_PEER", "fe80::2", 1);
     ::setenv("MAYA_DS4_USB4_TP1", "1", 1);
+    ::unsetenv("MAYA_DS4_EXPERT_SERVER_PINNED_IO");
+    ::setenv("MAYA_DS4_USB4_WORKER_PINNED_IO", "1", 1);
+    expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_PINNED_IO"), "1"), "old worker pinned-I/O name");
     expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_MAP"), "decode.tsv"), "old decode-link name");
     expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_PP_PEER"), "fe80::2"), "old prefill name");
     expect(!wire::env("MAYA_DS4_EXPERT_SERVER_TP1"), "decode-link prefix only for the decode link");
     ::setenv("MAYA_DS4_EXPERT_SERVER_MAP", "new.tsv", 1);
     expect(same(wire::env("MAYA_DS4_EXPERT_SERVER_MAP"), "new.tsv"), "new name wins");
-    for (const char* name : {"MAYA_DS4_EXPERT_SERVER_MAP", "MAYA_DS4_USB4_MAP", "MAYA_DS4_EVO_PP_PEER", "MAYA_DS4_USB4_TP1"})
+    for (const char* name : {"MAYA_DS4_EXPERT_SERVER_MAP", "MAYA_DS4_USB4_MAP", "MAYA_DS4_EVO_PP_PEER", "MAYA_DS4_USB4_TP1",
+                             "MAYA_DS4_USB4_WORKER_PINNED_IO"})
         ::unsetenv(name);
 }
 

@@ -8,6 +8,7 @@
 #include "maya/kernels/cpu/exl3_ref.hpp"
 
 #include <memory>
+#include <span>
 #include <stdexcept>
 #include <thread>
 
@@ -40,6 +41,24 @@ struct Device {
     void upload(const T* source, size_t count, cudaStream_t stream) const {
         check(cudaMemcpyAsync(data, source, count * sizeof(T), cudaMemcpyHostToDevice, stream));
     }
+};
+
+// Page-locked request and reply buffers for decode sessions. The decode
+// listener serves one session at a time, so a single pair is enough.
+class PinnedIo {
+    static constexpr size_t floats = size_t(wire::max_rows) * wire::dimension;
+    float* data_{};
+
+public:
+    PinnedIo() {
+        check(hipHostMalloc(reinterpret_cast<void**>(&data_), 2 * floats * sizeof(float), hipHostMallocNonCoherent));
+    }
+    ~PinnedIo() { (void)hipHostFree(data_); }
+    PinnedIo(const PinnedIo&) = delete;
+    PinnedIo& operator=(const PinnedIo&) = delete;
+
+    std::span<float> input(size_t size) const { return {data_, size}; }
+    std::span<float> output(size_t size) const { return {data_ + floats, size}; }
 };
 
 class Experts {
@@ -107,7 +126,7 @@ public:
     }
 
     bool compute(uint32_t rows, std::vector<wire::Pick>& picks,
-                 const std::vector<float>& input, std::vector<float>& output, bool prefill) {
+                 std::span<const float> input, std::span<float> output, bool prefill) {
         if (picks.empty()) return false;
         std::array<unsigned long long, entries> plan{}, groups{};
         std::array<float, entries> scales{};
@@ -218,11 +237,11 @@ public:
 };
 
 void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manifest& map,
-                bool prefill, std::mutex* shared_compute = nullptr) {
+                bool prefill, std::mutex* shared_compute = nullptr, const PinnedIo* pinned = nullptr) {
     if (!wire::accept_placement(socket, map.digest, experts.mode(prefill))) return;
 
     std::vector<wire::Pick> picks;
-    std::vector<float> input, output;
+    std::vector<float> input_storage, output_storage;
     // Keep an idle session until TCP closes it or a newer session supersedes it.
     while (socket.ready(POLLIN, wire::Clock::time_point::max())) {
         wire::Request request{};
@@ -231,12 +250,23 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
             request.rows == 0 || request.rows > wire::max_rows || request.picks == 0 ||
             request.picks > request.rows * wire::picks_per_row) return;
         picks.resize(request.picks);
-        input.resize(size_t(request.rows) * wire::dimension);
-        output.resize(input.size());
+        const size_t size = size_t(request.rows) * wire::dimension;
+        std::span<float> input, output;
+        if (pinned) {
+            input = pinned->input(size);
+            output = pinned->output(size);
+        } else {
+            input_storage.resize(size);
+            output_storage.resize(size);
+            input = input_storage;
+            output = output_storage;
+        }
         if (!socket.read(picks.data(), picks.size() * sizeof(wire::Pick), deadline) ||
             !socket.read(input.data(), input.size() * sizeof(float), deadline)) return;
         const auto start = wire::Clock::now();
-        // Both listeners use session-local buffers and share the device buffers and weights.
+        // Prefill sessions use session-local host buffers. The pinned pair belongs to
+        // the decode listener's single session. Both listeners serialize use of the
+        // shared device buffers, kernels and weights.
         std::unique_lock<std::mutex> compute_lock;
         if (shared_compute) compute_lock = std::unique_lock(*shared_compute);
         if (!experts.compute(request.rows, picks, input, output, prefill)) return;
@@ -332,8 +362,21 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
             std::vector<wire::WeightSegment>{{weights, {}}};
         experts.load(segments, map);
     }
+    // A prefill-only listener never uses the decode staging buffers.
+    std::unique_ptr<PinnedIo> pinned;
+    const char* pinned_option = wire::env("MAYA_DS4_EXPERT_SERVER_PINNED_IO");
+    if (!prefill && pinned_option && std::strcmp(pinned_option, "1") == 0) {
+        pinned = std::make_unique<PinnedIo>();
+        std::fprintf(stderr, "Decode staging: pinned_io=1\n");
+    }
     std::vector<wire::Pick> warm{{0, 0, 0, 1.0f}};
-    std::vector<float> zero(wire::dimension), output(zero.size());
+    std::vector<float> zero_storage(wire::dimension), output_storage(zero_storage.size());
+    std::span<float> zero = zero_storage, output = output_storage;
+    if (pinned) {
+        zero = pinned->input(wire::dimension);
+        output = pinned->output(wire::dimension);
+        std::fill(zero.begin(), zero.end(), 0.f);
+    }
     if (!experts.compute(1, warm, zero, output, prefill)) throw std::runtime_error("decode kernel warmup failed");
 
     if (prefill_port && !experts.compute(1, warm, zero, output, true))
@@ -367,7 +410,7 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
     std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, allowed_local, policy, sessions); });
     std::fprintf(stderr, "Ready on [%s%%%s]:%s\n", bind, policy.shown_interface(), port);
     while (auto peer = sessions.next())
-        serve_peer(*peer, experts, map, prefill, prefill_port ? &shared_compute : nullptr);
+        serve_peer(*peer, experts, map, prefill, prefill_port ? &shared_compute : nullptr, pinned.get());
     throw std::runtime_error("TCP accept loop stopped");
 }
 void exl3_map(const char* pack, const char* selection) {
