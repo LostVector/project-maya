@@ -4,7 +4,9 @@
 #include "../src/ds4/ds4_expert_server_sessions.hpp"
 #include "../src/ds4/ds4_expert_server_tp1.hpp"
 
+#include <bit>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string_view>
 #include <thread>
@@ -378,6 +380,57 @@ void exercise_legacy_environment() {
         ::unsetenv(name);
 }
 
+void exercise_exact_decode_split() {
+    // Every subset of the held picks, scored by the same cost model, against the solver's choice.
+    constexpr std::size_t capacity = 16;
+    constexpr int wire_bytes = 4096 * 2 * int(sizeof(float));
+    std::mt19937 random(20261205);
+    for (int trial = 0; trial < 2000; ++trial) {
+        const int route_rows = 1 + int(random() % wire::exact_decode_max_rows);
+        const int count = 1 + int(random() % 12);
+        std::vector<wire::DecodePickCost> picks;
+        for (int i = 0; i < count; ++i)
+            picks.push_back({int(random() % 5) - 1, int(random() % route_rows)});
+        const int cpu_us = wire::profile_cpu_pick_us(route_rows);
+        const auto cost = [&](const std::vector<bool>& remote, bool& admissible) {
+            int sent = 0, experts = 0;
+            unsigned rows = 0, slots = 0;
+            for (int i = 0; i < count; ++i) {
+                if (!remote[i]) continue;
+                ++sent;
+                rows |= 1u << picks[i].row;
+                if (!(slots & (1u << picks[i].slot))) ++experts;
+                slots |= 1u << picks[i].slot;
+            }
+            admissible = sent == 0 || experts >= 2 || sent < count;
+            return std::max((count - sent) * cpu_us, wire::finish_us(std::popcount(rows), sent, experts, wire_bytes));
+        };
+        std::vector<int> held;
+        for (int i = 0; i < count; ++i)
+            if (picks[i].slot >= 0) held.push_back(i);
+        int best = std::numeric_limits<int>::max();
+        for (unsigned subset = 0; subset < (1u << held.size()); ++subset) {
+            std::vector<bool> remote(count);
+            for (std::size_t j = 0; j < held.size(); ++j) remote[held[j]] = subset >> j & 1;
+            bool admissible = false;
+            const int time = cost(remote, admissible);
+            if (admissible) best = std::min(best, time);
+        }
+        const auto chosen = wire::optimal_decode<capacity>(picks, route_rows, false, wire_bytes);
+        std::vector<bool> remote(count);
+        for (int i = 0; i < count; ++i) {
+            expect(!chosen[i] || picks[i].slot >= 0, "exact split sends only held experts");
+            remote[i] = chosen[i];
+        }
+        bool admissible = false;
+        expect(cost(remote, admissible) == best && admissible, "exact split reaches the modelled minimum");
+    }
+    // One held expert leaves work local to overlap with; two can take every pick.
+    const std::vector<wire::DecodePickCost> single{{3, 0}, {3, 0}};
+    const auto one = wire::optimal_decode<capacity>(single, 1, false, wire_bytes);
+    expect(!(one[0] && one[1]), "a single remote expert keeps a residual");
+}
+
 void exercise_peer_policy() {
     const auto ip = [](const char* text) {
         in6_addr address{};
@@ -417,6 +470,7 @@ int main() {
         exercise_peer_policy();
         exercise_prefill_pack();
         exercise_tp1_decode_balance();
+        exercise_exact_decode_split();
         exercise_tp1_prefill_finish();
         exercise_reconnect();
         exercise_exl3_handshake();

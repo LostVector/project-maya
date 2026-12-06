@@ -141,6 +141,18 @@ the decode listener of a `--prefill-port` server. Prefill sessions keep
 their own pageable buffers. A `--prefill` server ignores the setting. The
 old name `MAYA_DS4_USB4_WORKER_PINNED_IO` still works.
 
+On the lead, `MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=3` splits MXFP4 decode
+steps of 1–5 rows between the CPU lane and the expert server instead of
+sending every held pick. For each step it picks the rows, experts and
+pick count that minimize the later of the two finish times, using the
+measured transport and per-pick CPU costs in
+`ds4_expert_server_finish_time.hpp`. A frame with a single expert still
+leaves work on the CPU lane. The lead logs
+`ds4: expert server decode split: exact for 1-5 rows`. Wider steps, the
+single-GPU TP1 path and EXL3 keep their own dispatch. The old name
+`MAYA_DS4_EVO_DECODE_BALANCE` still works. Other values print a note and
+keep the default dispatch.
+
 The default prefill admission considers batches of at least 2,048
 rows. Set `MAYA_DS4_EXPERT_SERVER_PP_SHORT_MAX_ROWS=1024` to consider batches of
 2–1,024 rows instead. Add `MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1` to trim admitted

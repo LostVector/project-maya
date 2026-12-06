@@ -17095,6 +17095,16 @@ struct Model::Impl {
                              "MAYA_DS4_EXPERT_SERVER_TIMEOUT_US", exl3_remote ? expert_server::exl3_decode_mode : 'K');
         if (expert_server_map)
             std::fprintf(stderr, "ds4: expert server %s\n", expert_server_ready ? "connected" : "using the local CPU lane");
+        // MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=3 splits MXFP4 decode steps of 1-5 rows between the CPU lane and
+        // the expert server so both are predicted to finish together. Otherwise every held pick goes remote.
+        const char* balance_option = expert_server::env("MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE");
+        const bool exact_balance = balance_option && std::strcmp(balance_option, "3") == 0 && !exl3_remote;
+        if (expert_server_ready && exact_balance)
+            std::fprintf(stderr, "ds4: expert server decode split: exact for 1-%d rows\n",
+                         expert_server::exact_decode_max_rows);
+        else if (expert_server_ready && balance_option && *balance_option && std::strcmp(balance_option, "0") != 0)
+            std::fprintf(stderr, "ds4: expert server decode balance %s is not supported here; every held pick "
+                                 "goes remote\n", balance_option);
         uint64_t server_sent = 0, server_answered = 0, server_failed = 0, server_picks = 0;
 #endif
         auto last = std::chrono::steady_clock::now();
@@ -17405,13 +17415,25 @@ struct Model::Impl {
                             costs.push_back({expert, expert_server_worker.slot(li, expert), pick / kPicks});
                         tp1_remote = expert_server::balance_tp1(costs, policy);
                     }
+                    constexpr size_t split_capacity =
+                        size_t(expert_server::Worker::max_rows) * expert_server::Worker::picks_per_row;
+                    const bool exact_split = exact_balance && !expert_server_tp1 &&
+                        T <= expert_server::exact_decode_max_rows && picks.size() <= split_capacity;
+                    std::array<bool, split_capacity> split_remote{};
+                    if (exact_split) {
+                        std::array<expert_server::DecodePickCost, split_capacity> costs;
+                        for (size_t i = 0; i < picks.size(); ++i)
+                            costs[i] = {expert_server_worker.slot(li, picks[i].first), picks[i].second / kPicks};
+                        split_remote = expert_server::optimal_decode<split_capacity>(
+                            std::span(costs).first(picks.size()), T, false, g.dim * 2 * (int) sizeof(float));
+                    }
                     int distinct = 0, previous = -1;
                     std::array<int, expert_server::Worker::max_rows> compact;
                     compact.fill(-1);
                     for (size_t i = 0; i < picks.size(); ++i) {
                         const auto& pick = picks[i];
                         const int slot = expert_server_worker.slot(li, pick.first);
-                        if (slot < 0 || (expert_server_tp1 && !tp1_remote[i])) {
+                        if (slot < 0 || (expert_server_tp1 && !tp1_remote[i]) || (exact_split && !split_remote[i])) {
                             local.push_back(pick);
                             continue;
                         }
@@ -17429,7 +17451,8 @@ struct Model::Impl {
                             r.w[row][original_pick]});
                     }
                     // A single remote expert is worthwhile only when CPU work remains to overlap.
-                    if (expert_server_tp1 ? !remote.empty() : distinct >= 2 || (T == 1 && distinct == 1 && !local.empty())) {
+                    if (expert_server_tp1 ? !remote.empty()
+                                          : distinct >= 2 || ((T == 1 || exact_split) && distinct == 1 && !local.empty())) {
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
                         if (spin_diagnostics_on) {
                             auto& count = lane_route & kDecodeLaneRequest ? lane_watch.decode_tcp : lane_watch.prefill_tcp;
