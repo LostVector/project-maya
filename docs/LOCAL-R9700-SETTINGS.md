@@ -333,7 +333,18 @@ MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1
 MAYA_DS4_RESUMED_BATCH_MIN=64
 MAYA_DS4_RESUMED_BATCH_MAX=511
 MAYA_DS4_SPIN_DIAGNOSTICS=1
+MAYA_DS4_READ_SHARE=25
 ```
+
+`MAYA_DS4_READ_SHARE=25` keeps a running answer moving while the other
+conversation reads a long prompt. Without it the answer gets one step
+between two 8K prompt pieces. In the local A/B, a 49K agent answer ran at
+0.1 tok/s while a 140,650-token prompt was read in 127-130 s. With 25 it
+ran at 6.8-7.5 tok/s, and the long prompt's first token came at
+155-156 s. With 50 the answer ran at 17-19 tok/s and the first token
+came at 197-200 s. Answers running alone decoded at 27-39 tok/s in all
+three arms. The slower read lasts only while another answer is running.
+Remove the setting to give long prompts priority again.
 
 The saved R4 profile includes the legacy `DS4_CACHE_SUB_RATIO=0`
 entry. The engine does not read this entry.
