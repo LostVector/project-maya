@@ -1,5 +1,7 @@
+#include "ds4_expert_server_cache_link.hpp"
 #include "ds4_expert_server_client.hpp"
 #include "ds4_expert_server_sessions.hpp"
+#include "ds4_expert_server_weights.hpp"
 
 #include "ds4_gguf.cuh"
 #include "ds4_kernels.cuh"
@@ -49,6 +51,7 @@ void check(cudaError_t result) {
 struct Stream {
     cudaStream_t handle{};
     Stream() { check(cudaStreamCreate(&handle)); }
+    explicit Stream(unsigned flags) { check(cudaStreamCreateWithFlags(&handle, flags)); }
     ~Stream() { cudaStreamDestroy(handle); }
 };
 
@@ -99,8 +102,86 @@ class Experts {
     Device<uint16_t> prefill_hidden_{entries * wire::feed_forward};
     Device<float> scales_{entries}, input_{activations}, hidden_{entries * wire::feed_forward},
         partial_{entries * wire::dimension}, output_{activations};
+    // The expert cache (ds4_expert_server_cache.hpp): each slot's expert and generation. A request's picks are checked
+    // and its compute runs under table_mutex_; a load changes a slot's entry under it and copies outside it.
+    std::mutex table_mutex_;
+    std::vector<wire::SlotEntry> slots_;
+    std::vector<uint8_t> loading_;
+    Stream copy_stream_{cudaStreamNonBlocking};   // (a load never waits for, or holds up, the compute stream)
 
 public:
+    void init_table(const wire::Manifest& map) {
+        slots_.assign(map.count, {});
+        loading_.assign(map.count, 0);
+        for (int key = 0; key < wire::cache_keys; ++key)
+            if (map.slots[size_t(key)] >= 0)
+                slots_[size_t(map.slots[size_t(key)])] = {key / wire::cache_experts, key % wire::cache_experts, 0, 0};
+    }
+    std::mutex& table_mutex() { return table_mutex_; }
+    void empty_slot(uint32_t slot, uint32_t generation) {
+        const std::lock_guard lock(table_mutex_);
+        slots_.at(slot) = {-1, -1, generation & wire::generation_mask, 0};
+    }
+    // (under table_mutex) every pick's slot held at its generation; the picks then name the plain slot
+    bool admit(std::vector<wire::Pick>& picks) const {
+        for (auto& pick : picks) {
+            const uint32_t slot = wire::slot_of(pick.slot);
+            if (slot >= slots_.size() || loading_[slot] || slots_[slot].layer < 0 ||
+                slots_[slot].generation != wire::generation_of(pick.slot))
+                return false;
+            pick.slot = slot;
+        }
+        return true;
+    }
+    std::vector<wire::SlotEntry> table() {
+        const std::lock_guard lock(table_mutex_);
+        return slots_;
+    }
+    // One expert from the store into a slot at a new generation; a wire::ControlStatus. `staging` holds an expert.
+    uint32_t load_slot(uint32_t slot, int layer, int expert, uint32_t generation, const wire::ExpertStore& store,
+                       uint8_t* staging) {
+        if (!exl3_layouts_.empty()) return wire::control_bad_request;   // (MXFP4 slots only)
+        if (slot >= slots_.size() || generation > wire::generation_mask) return wire::control_bad_request;
+        {
+            const std::lock_guard lock(table_mutex_);
+            for (size_t other = 0; other < slots_.size(); ++other)
+                if (other != slot && slots_[other].layer == layer && slots_[other].expert == expert)
+                    return wire::control_bad_request;   // (an expert held twice)
+        }
+        if (const uint32_t status = store.read(layer, expert, staging); status != wire::control_ok) return status;
+        {
+            const std::lock_guard lock(table_mutex_);   // (after any compute that may use the slot's old expert)
+            slots_[slot] = {-1, -1, generation, 0};
+            loading_[slot] = 1;
+        }
+        const bool copied =
+            cudaMemcpyAsync(resident_[slot], staging, wire::expert_bytes, cudaMemcpyHostToDevice, copy_stream_.handle) ==
+                cudaSuccess &&
+            cudaStreamSynchronize(copy_stream_.handle) == cudaSuccess;
+        // MAYA_DS4_EXPERT_CACHE_VERIFY=1: the slot read back and compared with the store's checked bytes
+        static const bool verify = [] {
+            const char* v = std::getenv("MAYA_DS4_EXPERT_CACHE_VERIFY");
+            return v && std::strcmp(v, "1") == 0;
+        }();
+        bool same = copied;
+        if (copied && verify) {
+            std::vector<uint8_t> back(wire::expert_bytes);
+            same = cudaMemcpyAsync(back.data(), resident_[slot], back.size(), cudaMemcpyDeviceToHost,
+                                   copy_stream_.handle) == cudaSuccess &&
+                   cudaStreamSynchronize(copy_stream_.handle) == cudaSuccess &&
+                   std::memcmp(back.data(), staging, back.size()) == 0;
+            if (!same) std::fprintf(stderr, "maya-expert-server: slot %u readback differs from the store\n", slot);
+        }
+        const std::lock_guard lock(table_mutex_);
+        loading_[slot] = 0;
+        if (!same) {
+            (void) cudaGetLastError();
+            return wire::control_copy_failed;
+        }
+        slots_[slot] = {layer, expert, generation, 0};
+        return wire::control_ok;
+    }
+
     void load(const std::vector<wire::WeightSegment>& segments, const wire::Manifest& map) {
         wire::load_weight_segments(segments, map, [&](size_t slot, const std::vector<uint8_t>& expert) {
             if (slot % experts_per_slab == 0) {
@@ -292,12 +373,63 @@ void serve_peer(const wire::Socket& socket, Experts& experts, const wire::Manife
         // shared device buffers, kernels and weights.
         std::unique_lock<std::mutex> compute_lock;
         if (shared_compute) compute_lock = std::unique_lock(*shared_compute);
+        std::unique_lock table_lock(experts.table_mutex());
+        if (!experts.admit(picks)) {
+            // A slot generation the server no longer holds (the expert cache moved it): a stale reply, no rows. The
+            // lead computes the picks itself.
+            table_lock.unlock();
+            if (compute_lock.owns_lock()) compute_lock.unlock();
+            const wire::Reply stale{request.sequence, 0, 0};
+            if (!socket.write(&stale, sizeof(stale), deadline)) return;
+            continue;
+        }
         if (!experts.compute(request.rows, picks, input, output, prefill)) return;
+        table_lock.unlock();
         if (compute_lock.owns_lock()) compute_lock.unlock();
         const auto elapsed = std::chrono::duration_cast<std::chrono::nanoseconds>(wire::Clock::now() - start).count();
         const wire::Reply reply{request.sequence, request.rows, uint64_t(elapsed)};
         if (!socket.write(&reply, sizeof(reply), deadline) ||
             !socket.write(output.data(), output.size() * sizeof(float), deadline)) return;
+    }
+}
+
+// The expert cache's options (--store, --cache-state, --control-port).
+struct CacheOptions {
+    const char* store = nullptr;        // the store; its index is <store>.index
+    const char* state = nullptr;        // the slot table, saved after each load and restored at start
+    const char* control_port = nullptr;
+};
+
+// The lead's control connection: TABLE (the slots' experts and generations) and LOAD (a store expert into a slot).
+void serve_control(const wire::Socket& socket, Experts& experts, const wire::Manifest& map,
+                   const wire::ExpertStore& store, const char* state, uint8_t* staging) {
+    if (!wire::accept_placement(socket, map.digest, wire::control_mode)) return;
+    while (socket.ready(POLLIN, wire::Clock::time_point::max())) {
+        wire::ControlRequest request;
+        if (!wire::read_control(socket, request, wire::Clock::now() + 2s)) return;
+        wire::ControlReply reply;
+        reply.op = request.op;
+        reply.sequence = request.sequence;
+        if (request.op == wire::control_table) {
+            const auto table = experts.table();
+            reply.count = uint32_t(table.size());
+            if (!wire::write_control(socket, reply, &table, wire::Clock::now() + 2s)) return;
+            continue;
+        }
+        if (request.op == wire::control_load) {
+            const auto start = wire::Clock::now();
+            reply.slot = request.slot;
+            reply.generation = request.generation;
+            reply.status = experts.load_slot(request.slot, request.layer, request.expert, request.generation, store,
+                                             staging);
+            reply.micros = uint32_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                wire::Clock::now() - start).count());
+            if (reply.status == wire::control_ok && state && !wire::write_slot_state(state, map.digest, experts.table()))
+                std::fprintf(stderr, "maya-expert-server: cannot save the slot table to %s\n", state);
+        } else {
+            reply.status = wire::control_bad_request;
+        }
+        if (!wire::write_control(socket, reply, nullptr, wire::Clock::now() + 2s)) return;
     }
 }
 
@@ -356,7 +488,8 @@ wire::Socket make_listener(sockaddr_in6 target) {
 }
 
 void serve(const char* bind, const char* port, const char* weights, const char* manifest,
-           bool prefill, bool segmented, const char* prefill_port, bool exl3, const wire::PeerPolicy& policy) {
+           bool prefill, bool segmented, const char* prefill_port, bool exl3, const wire::PeerPolicy& policy,
+           const CacheOptions& cache) {
     sockaddr_in6 target{};
     if (!wire::address(target, bind, port))
         throw std::runtime_error(std::string("expected a link-local IPv6 address on ") + policy.shown_interface() +
@@ -384,6 +517,38 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
         const auto segments = segmented ? wire::read_weight_segments(weights) :
             std::vector<wire::WeightSegment>{{weights, {}}};
         experts.load(segments, map);
+    }
+    experts.init_table(map);
+    // The expert cache: the store, and the slot table the last run left (its loads replayed from the store).
+    wire::ExpertStore store;
+    uint8_t* staging = nullptr;
+    if (cache.store) {
+        if (exl3) throw std::runtime_error("the expert cache holds MXFP4 experts only");
+        store.open(cache.store, std::string(cache.store) + ".index");
+        check(hipHostMalloc(reinterpret_cast<void**>(&staging), wire::expert_bytes, hipHostMallocDefault));
+        std::fprintf(stderr, "Expert store %s\n", cache.store);
+    }
+    if (cache.state) {
+        std::vector<wire::SlotEntry> saved(map.count);
+        if (wire::read_slot_state(cache.state, map.digest, saved)) {
+            if (!store.available()) throw std::runtime_error("a saved slot table needs --store");
+            const auto current = experts.table();
+            size_t replayed = 0;
+            // (slots emptied first, so a saved expert's old slot never holds it twice)
+            for (size_t slot = 0; slot < saved.size(); ++slot)
+                if (!(saved[slot] == current[slot])) experts.empty_slot(uint32_t(slot), saved[slot].generation);
+            for (size_t slot = 0; slot < saved.size(); ++slot) {
+                if (saved[slot] == current[slot] || saved[slot].layer < 0) continue;
+                const uint32_t status = experts.load_slot(uint32_t(slot), saved[slot].layer, saved[slot].expert,
+                                                          saved[slot].generation, store, staging);
+                if (status != wire::control_ok)
+                    throw std::runtime_error(std::string("restoring the slot table: ") + wire::control_status_text(status));
+                ++replayed;
+            }
+            std::fprintf(stderr, "Restored the saved slot table: %zu slots loaded from the store\n", replayed);
+        } else if (std::ifstream(cache.state).good()) {
+            std::fprintf(stderr, "warning: %s is not a slot table for this map; starting from the map\n", cache.state);
+        }
     }
     report_power_level();
     // A prefill-only listener never uses the decode staging buffers.
@@ -429,6 +594,30 @@ void serve(const char* bind, const char* port, const char* weights, const char* 
         });
         check(prefill_device.get_future().get());
         std::fprintf(stderr, "Prefill ready on [%s%%%s]:%s\n", bind, policy.shown_interface(), prefill_port);
+    }
+    // The expert cache's control connection (the newest one wins, as on the other ports).
+    wire::Socket control_listener;
+    wire::Sessions control_sessions;
+    std::jthread control_acceptor, control_consumer;
+    if (cache.control_port) {
+        sockaddr_in6 control_target{};
+        if (!wire::address(control_target, bind, cache.control_port) || control_target.sin6_port == target.sin6_port ||
+            (prefill_port && control_target.sin6_port == prefill_target.sin6_port))
+            throw std::runtime_error("expected a separate valid control port");
+        if (!store.available()) throw std::runtime_error("--control-port needs --store");
+        control_listener = make_listener(control_target);
+        int control_device = 0;
+        check(hipGetDevice(&control_device));
+        control_acceptor = std::jthread([&](std::stop_token stop) {
+            accept_peers(stop, control_listener, allowed_local, policy, control_sessions);
+        });
+        control_consumer = std::jthread([&, control_device] {
+            if (hipSetDevice(control_device) != hipSuccess) return;
+            while (auto peer = control_sessions.next())
+                serve_control(*peer, experts, map, store, cache.state, staging);
+        });
+        std::fprintf(stderr, "Expert cache control ready on [%s%%%s]:%s\n", bind, policy.shown_interface(),
+                     cache.control_port);
     }
     wire::Sessions sessions;
     std::jthread acceptor([&](std::stop_token stop) { accept_peers(stop, listener, allowed_local, policy, sessions); });
@@ -548,6 +737,7 @@ int main(int argc, char** argv) {
     }
     bool prefill = false, segmented = false, exl3 = false;
     const char* prefill_port = nullptr;
+    CacheOptions cache;
     wire::PeerPolicy policy;
     bool interface_set = false;
     bool valid = argc >= 5;
@@ -557,16 +747,22 @@ int main(int argc, char** argv) {
         else if (std::strcmp(argv[i], "--exl3") == 0 && !exl3) exl3 = true;
         else if (std::strcmp(argv[i], "--prefill-port") == 0 && !prefill_port && i + 1 < argc)
             prefill_port = argv[++i];
+        else if (std::strcmp(argv[i], "--store") == 0 && !cache.store && i + 1 < argc) cache.store = argv[++i];
+        else if (std::strcmp(argv[i], "--cache-state") == 0 && !cache.state && i + 1 < argc) cache.state = argv[++i];
+        else if (std::strcmp(argv[i], "--control-port") == 0 && !cache.control_port && i + 1 < argc)
+            cache.control_port = argv[++i];
         else if (std::strcmp(argv[i], "--interface") == 0 && !interface_set && i + 1 < argc)
             valid = interface_set = policy.set_interface(argv[++i]);
         else if (std::strcmp(argv[i], "--allow-peer") == 0 && i + 1 < argc)
             valid = policy.allow(argv[++i]);
         else valid = false;
     }
-    if (!valid || (prefill && prefill_port) || (exl3 && segmented)) {
+    if (!valid || (prefill && prefill_port) || (exl3 && segmented) || (exl3 && cache.store) ||
+        (cache.control_port && !cache.store)) {
         std::fprintf(stderr, "usage: %s <bind-ipv6> <port> <expert-weights-or-list> <expert-map> "
                              "[--prefill | --prefill-port port] [--segments | --exl3]\n"
                              "       [--interface name] [--allow-peer link-local-ipv6]...\n"
+                             "       [--store expert-store --control-port port [--cache-state file]]\n"
                              "       %s --exl3-map <native-index-dir> <selection-tsv>\n"
                              "       %s --check-exl3|--reference-exl3 <native-index-dir> <expert-map>\n",
                      argv[0], argv[0], argv[0]);
@@ -577,7 +773,7 @@ int main(int argc, char** argv) {
         return 2;
     }
     try {
-        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port, exl3, policy);
+        serve(argv[1], argv[2], argv[3], argv[4], prefill, segmented, prefill_port, exl3, policy, cache);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "maya-expert-server: %s\n", error.what());

@@ -6,6 +6,7 @@
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <span>
 #include <utility>
 
@@ -135,6 +136,124 @@ std::array<bool, Capacity> optimal_decode(std::span<const DecodePickCost> picks,
         --remaining;
     }
     assert(remaining == 0);
+    return selected;
+}
+
+// MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=4: the exact split on costs fitted to measured lane calls
+// (DS4_LANE_CALL_LOG). The CPU lane's cost is per distinct expert, since an expert's weights are read once
+// for all its rows. The expert server's is a per-row transport, plus a cost per distinct expert and per extra
+// pick of an expert. An expert is sent whole or not at all within the frame's rows; one split between the
+// two sides would be read on both. MAYA_DS4_EXPERT_SERVER_SPLIT_COSTS overrides the costs:
+// "cpu_base,cpu_expert,cpu_extra_pick,t1,t2,t3,t4,t5,remote_expert,remote_extra_pick" (microseconds).
+struct FittedSplitCosts {
+    // (fitted 2026-12-08 to 440,672 lane calls on the three-R9700 lead and the Strix Halo expert server, medians:
+    //  the CPU lane 395 us an expert; the server 460 + 43 a row beyond the first + 98 an expert + 10 an extra pick)
+    int cpu_base_us = 0, cpu_expert_us = 395, cpu_extra_pick_us = 10;
+    std::array<int, exact_decode_max_rows> transport_us{460, 503, 546, 589, 632};
+    int remote_expert_us = 98, remote_extra_pick_us = 10;
+
+    static FittedSplitCosts parse(const char* text) {
+        FittedSplitCosts c;
+        if (!text || !*text) return c;
+        int v[10];
+        int n = 0;
+        const char* p = text;
+        while (n < 10 && *p) {
+            char* end = nullptr;
+            const long x = std::strtol(p, &end, 10);
+            if (end == p || x < 0 || x > 100000) return FittedSplitCosts{};
+            v[n++] = int(x);
+            p = *end == ',' ? end + 1 : end;
+            if (*end != ',' && *end) return FittedSplitCosts{};
+        }
+        if (n != 10) return FittedSplitCosts{};
+        c.cpu_base_us = v[0], c.cpu_expert_us = v[1], c.cpu_extra_pick_us = v[2];
+        for (int i = 0; i < exact_decode_max_rows; ++i) c.transport_us[size_t(i)] = v[3 + i];
+        c.remote_expert_us = v[8], c.remote_extra_pick_us = v[9];
+        return c;
+    }
+    int cpu_us(int experts, int picks) const {
+        return picks ? cpu_base_us + cpu_expert_us * experts + cpu_extra_pick_us * (picks - experts) : 0;
+    }
+    int remote_us(int rows, int experts, int picks) const {
+        if (!picks) return 0;
+        const int r = std::clamp(rows, 1, exact_decode_max_rows);
+        return transport_us[size_t(r - 1)] + remote_expert_us * experts + remote_extra_pick_us * (picks - experts);
+    }
+};
+
+// One routed decode pick for the fitted split: its expert, expert server slot (-1: not held) and row.
+struct FittedPick {
+    int expert;
+    int slot;
+    int row;
+};
+
+// The picks to send (true) so the two sides finish together by FittedSplitCosts; none when the CPU lane alone
+// is predicted fastest.
+template <std::size_t Capacity>
+std::array<bool, Capacity> fitted_decode(std::span<const FittedPick> picks, int route_rows,
+                                         const FittedSplitCosts& costs) {
+    assert(picks.size() <= Capacity && route_rows > 0 && route_rows <= exact_decode_max_rows);
+    struct Group {
+        int expert = -1;
+        bool held = false;
+        std::array<int, exact_decode_max_rows> row_picks{};
+    };
+    std::array<Group, Capacity> groups;
+    std::array<int, Capacity> pick_group{};
+    int group_count = 0;
+    unsigned held_rows = 0;
+    for (std::size_t i = 0; i < picks.size(); ++i) {
+        int g = 0;
+        while (g < group_count && groups[size_t(g)].expert != picks[i].expert) ++g;
+        if (g == group_count) groups[size_t(group_count++)] = Group{picks[i].expert, picks[i].slot >= 0, {}};
+        ++groups[size_t(g)].row_picks[size_t(picks[i].row)];
+        pick_group[i] = g;
+        if (picks[i].slot >= 0) held_rows |= 1u << picks[i].row;
+    }
+    const int total = int(picks.size());
+    int best_us = costs.cpu_us(group_count, total);
+    unsigned best_mask = 0;
+    std::array<bool, Capacity> best_sent{};   // (by group)
+    std::array<int, Capacity> order{};
+    for (unsigned mask = held_rows; mask; mask = (mask - 1) & held_rows) {
+        // the held groups with picks in the mask's rows: those wholly inside it first, then by picks in it
+        std::array<int, Capacity> in{}, out{};
+        int candidates = 0;
+        for (int g = 0; g < group_count; ++g) {
+            for (int r = 0; r < route_rows; ++r)
+                (mask & (1u << r) ? in : out)[size_t(g)] += groups[size_t(g)].row_picks[size_t(r)];
+            if (groups[size_t(g)].held && in[size_t(g)] > 0) order[size_t(candidates++)] = g;
+        }
+        std::sort(order.begin(), order.begin() + candidates, [&](int a, int b) {
+            if ((out[size_t(a)] == 0) != (out[size_t(b)] == 0)) return out[size_t(a)] == 0;
+            return in[size_t(a)] > in[size_t(b)];
+        });
+        int local_experts = group_count, local_picks = total, sent_experts = 0, sent_picks = 0;
+        unsigned rows = 0;
+        for (int k = 0; k < candidates; ++k) {
+            const int g = order[size_t(k)];
+            ++sent_experts;
+            sent_picks += in[size_t(g)];
+            local_picks -= in[size_t(g)];
+            if (out[size_t(g)] == 0) --local_experts;
+            for (int r = 0; r < route_rows; ++r)
+                if ((mask & (1u << r)) && groups[size_t(g)].row_picks[size_t(r)]) rows |= 1u << r;
+            const int time = std::max(costs.cpu_us(local_experts, local_picks),
+                                      costs.remote_us(std::popcount(rows), sent_experts, sent_picks));
+            if (time < best_us) {
+                best_us = time;
+                best_mask = mask;
+                best_sent = {};
+                for (int j = 0; j <= k; ++j) best_sent[size_t(order[size_t(j)])] = true;
+            }
+        }
+    }
+    std::array<bool, Capacity> selected{};
+    if (!best_mask) return selected;
+    for (std::size_t i = 0; i < picks.size(); ++i)
+        selected[i] = best_sent[size_t(pick_group[i])] && (best_mask & (1u << picks[i].row));
     return selected;
 }
 

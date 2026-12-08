@@ -668,6 +668,12 @@ if(MAYA_BUILD_TESTS)
       target_link_libraries(ds4_expert_server_weights_test PRIVATE OpenSSL::Crypto)
       add_test(NAME ds4_expert_server_weights_test COMMAND ds4_expert_server_weights_test)
       set_tests_properties(ds4_expert_server_weights_test PROPERTIES TIMEOUT 10)
+      # the expert cache (src/ds4/ds4_expert_server_cache*.hpp): table, policy, saved slots, control wire, store
+      add_executable(ds4_expert_server_cache_test tests/ds4_expert_server_cache_test.cpp)
+      target_include_directories(ds4_expert_server_cache_test PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/include)
+      target_link_libraries(ds4_expert_server_cache_test PRIVATE OpenSSL::Crypto Threads::Threads)
+      add_test(NAME ds4_expert_server_cache_test COMMAND ds4_expert_server_cache_test ${CMAKE_CURRENT_BINARY_DIR})
+      set_tests_properties(ds4_expert_server_cache_test PROPERTIES TIMEOUT 60)
     endif()
   endif()
   # maya-hy4's HY4_PSTREAM: the passes, the order their copies and kernels are queued in, the swaps (src/hy4/hy4_pstream.hpp;

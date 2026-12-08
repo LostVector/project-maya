@@ -30,6 +30,7 @@
 #include <utility>
 #include <vector>
 
+#include "ds4_expert_server_cache.hpp"
 #include "ds4_expert_server_env.hpp"
 #include "ds4_expert_server_link.hpp"
 #include "ds4_expert_server_metrics.hpp"
@@ -268,9 +269,17 @@ public:
     }
 
     bool available() const { return socket_.get() >= 0; }
+    // The server's slot for an expert (-1: not held). With the expert cache (ds4_expert_server_cache.hpp) the value
+    // also carries the slot's generation; callers treat it as an identifier.
     int slot(int layer, int expert) const {
-        return available() && layer >= 0 && layer < layers && expert >= 0 && expert < experts
-            ? manifest_.slots[layer * experts + expert] : -1;
+        if (!available() || layer < 0 || layer >= layers || expert < 0 || expert >= experts) return -1;
+        return table_ ? table_->get(layer, expert) : manifest_.slots[layer * experts + expert];
+    }
+    const Manifest& manifest() const { return manifest_; }
+    // The expert cache's table in place of the map's fixed slots; a stale reply counts into `stale`.
+    void set_table(const SlotTable* table, std::atomic<uint64_t>* stale) {
+        table_ = table;
+        stale_ = stale;
     }
 
     bool begin(uint32_t seq, const std::vector<Pick>& picks, const std::vector<int>& indices,
@@ -310,6 +319,14 @@ public:
         bool timed_out = false;
         observe("read-header");
         if (!socket_.read(&reply, sizeof(reply), deadline_, &timed_out)) return fail("header", timed_out);
+        if (table_ && reply.sequence == sequence_ && reply.rows == 0) {
+            // (the expert cache: a pick named a slot generation the server no longer holds; the caller computes the
+            //  picks itself and the manager re-reads the server's table)
+            pending_ = false;
+            if (stale_) stale_->fetch_add(1, std::memory_order_relaxed);
+            observe("idle");
+            return false;
+        }
         if (reply.sequence != sequence_ || reply.rows != rows_) return fail("reply identity");
         result.resize(size_t(rows_) * dimension);
         observe("read-payload");
@@ -329,7 +346,7 @@ public:
         return true;
     }
 
-private:
+    // (also the expert cache's control connection, ds4_expert_server_cache_link.hpp)
     static Socket connect_stream(sockaddr_in6 target, std::string link, const std::string& digest, char mode) {
         if (IN6_IS_ADDR_LINKLOCAL(&target.sin6_addr)) {
             target.sin6_scope_id = if_nametoindex(link.c_str());
@@ -355,6 +372,7 @@ private:
         return stream;
     }
 
+private:
     bool link_ready() {
         if (!IN6_IS_ADDR_LINKLOCAL(&target_.sin6_addr)) return true;
         const auto now = Clock::now();
@@ -426,6 +444,8 @@ private:
     LinkMetrics* metrics_ = nullptr;
     Socket socket_;
     Manifest manifest_;
+    const SlotTable* table_ = nullptr;
+    std::atomic<uint64_t>* stale_ = nullptr;
     sockaddr_in6 target_{};
     std::future<Socket> reconnect_;
     Clock::time_point retry_after_{}, next_link_probe_{};

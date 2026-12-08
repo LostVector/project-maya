@@ -51,6 +51,7 @@
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
+#include "ds4_expert_server_cache_link.hpp"
 #include "ds4_expert_server_client.hpp"
 #include "ds4_expert_server_env.hpp"
 
@@ -17095,11 +17096,25 @@ struct Model::Impl {
                              "MAYA_DS4_EXPERT_SERVER_TIMEOUT_US", exl3_remote ? expert_server::exl3_decode_mode : 'K');
         if (expert_server_map)
             std::fprintf(stderr, "ds4: expert server %s\n", expert_server_ready ? "connected" : "using the local CPU lane");
+        // MAYA_DS4_EXPERT_CACHE=1: the server's slots follow the decode routing (ds4_expert_server_cache_link.hpp)
+        if (auto* cache = expert_server::CacheManager::get(); cache && expert_server_map && !exl3_remote)
+            cache->attach(expert_server_worker);
         // MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=3 splits MXFP4 decode steps of 1-5 rows between the CPU lane and
         // the expert server so both are predicted to finish together. Otherwise every held pick goes remote.
         const char* balance_option = expert_server::env("MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE");
-        const bool exact_balance = balance_option && std::strcmp(balance_option, "3") == 0 && !exl3_remote;
-        if (expert_server_ready && exact_balance)
+        const bool fitted_balance = balance_option && std::strcmp(balance_option, "4") == 0 && !exl3_remote;
+        const bool exact_balance =
+            (balance_option && std::strcmp(balance_option, "3") == 0 && !exl3_remote) || fitted_balance;
+        const auto fitted_costs =
+            expert_server::FittedSplitCosts::parse(expert_server::env("MAYA_DS4_EXPERT_SERVER_SPLIT_COSTS"));
+        if (expert_server_ready && fitted_balance)
+            std::fprintf(stderr, "ds4: expert server decode split: fitted for 1-%d rows (CPU %d + %d an expert + %d an "
+                                 "extra pick; server transport %d/%d/%d/%d/%d + %d an expert + %d an extra pick, us)\n",
+                         expert_server::exact_decode_max_rows, fitted_costs.cpu_base_us, fitted_costs.cpu_expert_us,
+                         fitted_costs.cpu_extra_pick_us, fitted_costs.transport_us[0], fitted_costs.transport_us[1],
+                         fitted_costs.transport_us[2], fitted_costs.transport_us[3], fitted_costs.transport_us[4],
+                         fitted_costs.remote_expert_us, fitted_costs.remote_extra_pick_us);
+        else if (expert_server_ready && exact_balance)
             std::fprintf(stderr, "ds4: expert server decode split: exact for 1-%d rows\n",
                          expert_server::exact_decode_max_rows);
         else if (expert_server_ready && balance_option && *balance_option && std::strcmp(balance_option, "0") != 0)
@@ -17387,6 +17402,9 @@ struct Model::Impl {
                 };
 #if defined(__linux__) && defined(MAYA_USE_HIP)
                 if (lane_route & kDecodeLaneRequest) {
+                    // the expert cache's scores: the experts this decode window needs from the CPU lane
+                    if (auto* cache = expert_server::CacheManager::get(); cache && !l.mtp)
+                        for (const auto& pick : picks) cache->note(li, pick.first);
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
                     if (spin_diagnostics_on) lane_watch.stage.store("tcp-refresh", std::memory_order_relaxed);
 #endif
@@ -17420,7 +17438,14 @@ struct Model::Impl {
                     const bool exact_split = exact_balance && !expert_server_tp1 &&
                         T <= expert_server::exact_decode_max_rows && picks.size() <= split_capacity;
                     std::array<bool, split_capacity> split_remote{};
-                    if (exact_split) {
+                    if (exact_split && fitted_balance) {
+                        std::array<expert_server::FittedPick, split_capacity> fitted;
+                        for (size_t i = 0; i < picks.size(); ++i)
+                            fitted[i] = {picks[i].first, expert_server_worker.slot(li, picks[i].first),
+                                         picks[i].second / kPicks};
+                        split_remote = expert_server::fitted_decode<split_capacity>(
+                            std::span(fitted).first(picks.size()), T, fitted_costs);
+                    } else if (exact_split) {
                         std::array<expert_server::DecodePickCost, split_capacity> costs;
                         for (size_t i = 0; i < picks.size(); ++i)
                             costs[i] = {expert_server_worker.slot(li, picks[i].first), picks[i].second / kPicks};

@@ -198,6 +198,17 @@ single-GPU TP1 path and EXL3 keep their own dispatch. The old name
 `MAYA_DS4_EVO_DECODE_BALANCE` still works. Other values print a note and
 keep the default dispatch.
 
+`MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=4` uses the same split with costs
+fitted to measured decode calls. It charges the CPU lane per distinct
+expert, because an expert's weights are read once for all of its rows. It
+charges the expert server per row, per expert and per extra pick. An expert
+is sent whole or not at all within the frame's rows. Override the costs with
+`MAYA_DS4_EXPERT_SERVER_SPLIT_COSTS=cpu_base,cpu_expert,cpu_extra_pick,t1,t2,t3,t4,t5,remote_expert,remote_extra_pick`
+(microseconds; `t1`–`t5` are the transport for 1–5 rows). The lead logs the
+costs in use. On three R9700s with a Strix Halo expert server and the expert
+cache, modes 3 and 4 ran at the same speed in a 16-run paired test, so mode 3
+stays the recommended setting.
+
 The default prefill admission considers batches of at least 2,048
 rows. Set `MAYA_DS4_EXPERT_SERVER_PP_SHORT_MAX_ROWS=1024` to consider batches of
 2–1,024 rows instead. Add `MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1` to trim admitted
@@ -206,6 +217,58 @@ local copy window. Both settings apply only when the prefill endpoint
 is configured. Verify routing and model quality for each serving
 profile. See [local R9700 settings](LOCAL-R9700-SETTINGS.md) for the
 RDNA4 lead profile tested with the shared expert server.
+
+## Expert cache
+
+With the expert cache, the server's slots follow the lead's recent decode routing instead of a fixed map. The lead
+counts the routed experts its CPU lane computes during decode, as a score that decays with decode work, not time. When
+an expert outside the server scores higher than the server's coldest held expert by a margin, the lead asks the server
+to load it into that slot. The server reads the expert from a store holding every expert and checks the expert's
+SHA-256. Nothing crosses the link but the request.
+
+Each pick names its slot together with the slot's generation. The server answers a frame that names a generation it no
+longer holds with a stale reply (no rows), and the lead computes those picks itself. A slot that changes while a frame
+is in flight therefore costs time, never a wrong result. The decode and prefill connections share one table.
+
+Export the store on the lead, streamed to the server (all 15,360 experts, about 289 GB):
+
+```sh
+python tools/ds4/export_expert_store.py /path/to/pack --index experts.store.index --stdout | \
+  ssh expert-server 'cat > /path/experts.store'
+scp experts.store.index expert-server:/path/experts.store.index
+```
+
+Start the server with the store, a control port and a file for its slot table. The table is saved after every load, and
+a restart reloads it from the store, so the server comes back with the experts it held:
+
+```sh
+build-worker/maya-expert-server fe80::1234 45782 /path/to/weights.segments /path/to/experts.map --segments \
+  --prefill-port 45821 --store /path/experts.store --control-port 45823 --cache-state /path/slots.state
+```
+
+On the lead, set `MAYA_DS4_EXPERT_CACHE=1` and `MAYA_DS4_EXPERT_SERVER_CONTROL_PORT=45823` with the usual decode
+settings. Without them, or against a server without a control port, the map's slots stay fixed. The lead reports the
+share of CPU-lane decode picks the server held, and its loads, once a minute:
+
+```text
+ds4: expert cache: 71.4% of 52310 CPU-lane decode picks held by the expert server; 212 loads (41.2 ms each), 0 failed, 0 stale replies in all
+```
+
+| Lead setting | Default | Meaning |
+| --- | ---: | --- |
+| `MAYA_DS4_EXPERT_CACHE_HALF_LIFE` | 100000 | CPU-lane decode picks for a pick's weight to halve |
+| `MAYA_DS4_EXPERT_CACHE_MARGIN` | 1.25 | A newcomer must score above the coldest held expert times this, plus the bonus |
+| `MAYA_DS4_EXPERT_CACHE_BONUS` | 4 | Picks |
+| `MAYA_DS4_EXPERT_CACHE_INTERVAL_MS` | 100 | Minimum time between loads |
+
+Loads copy on their own non-blocking stream, so a load never waits for decode work or holds it up. An earlier build
+copied on a blocking stream and read each slot back through pageable memory on the default stream. Within minutes of
+loading it put the server's decode kernels into a lasting slow state (about 130 ms a step instead of 55, with the GPU
+waiting rather than computing). On the server, `MAYA_DS4_EXPERT_CACHE_VERIFY=1` reads each loaded slot back and
+compares it with the store's bytes. It is for diagnosis; leave it off while serving (the store's SHA-256 already checks
+every read).
+The cache holds MXFP4 experts only. `tests/ds4_expert_server_cache_test.cpp` covers the table, policy, saved state,
+control wire, stale replies and the store without a GPU.
 
 ## Other links
 
