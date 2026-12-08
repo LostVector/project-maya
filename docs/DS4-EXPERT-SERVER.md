@@ -198,6 +198,17 @@ single-GPU TP1 path and EXL3 keep their own dispatch. The old name
 `MAYA_DS4_EVO_DECODE_BALANCE` still works. Other values print a note and
 keep the default dispatch.
 
+`MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=4` uses the same split with costs
+fitted to measured decode calls. It charges the CPU lane per distinct
+expert, because an expert's weights are read once for all of its rows. It
+charges the expert server per row, per expert and per extra pick. An expert
+is sent whole or not at all within the frame's rows. Override the costs with
+`MAYA_DS4_EXPERT_SERVER_SPLIT_COSTS=cpu_base,cpu_expert,cpu_extra_pick,t1,t2,t3,t4,t5,remote_expert,remote_extra_pick`
+(microseconds; `t1`–`t5` are the transport for 1–5 rows). The lead logs the
+costs in use. On three R9700s with a Strix Halo expert server and the expert
+cache, modes 3 and 4 ran at the same speed in a 16-run paired test, so mode 3
+stays the recommended setting.
+
 The default prefill admission considers batches of at least 2,048
 rows. Set `MAYA_DS4_EXPERT_SERVER_PP_SHORT_MAX_ROWS=1024` to consider batches of
 2–1,024 rows instead. Add `MAYA_DS4_EXPERT_SERVER_PP_BALANCE=1` to trim admitted

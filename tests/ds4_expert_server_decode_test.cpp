@@ -1,3 +1,4 @@
+#include <algorithm>
 #include "../src/ds4/ds4_expert_server_env.hpp"
 #include "../src/ds4/ds4_expert_server_link.hpp"
 #include "../src/ds4/ds4_expert_server_prefill_pack.hpp"
@@ -431,6 +432,79 @@ void exercise_exact_decode_split() {
     expect(!(one[0] && one[1]), "a single remote expert keeps a residual");
 }
 
+void exercise_fitted_decode_split() {
+    constexpr std::size_t capacity = 30;
+    const wire::FittedSplitCosts costs;
+    // (the time a choice takes, by the cost model; sent[i] for each pick)
+    auto time_of = [&](std::span<const wire::FittedPick> picks, const std::array<bool, capacity>& sent) {
+        std::vector<int> local_e, remote_e;
+        int local_p = 0, remote_p = 0;
+        unsigned rows = 0;
+        for (std::size_t i = 0; i < picks.size(); ++i) {
+            if (sent[i]) {
+                expect(picks[i].slot >= 0, "only held picks are sent");
+                remote_e.push_back(picks[i].expert), ++remote_p, rows |= 1u << picks[i].row;
+            } else {
+                local_e.push_back(picks[i].expert), ++local_p;
+            }
+        }
+        auto distinct = [](std::vector<int> v) {
+            std::sort(v.begin(), v.end());
+            return int(std::unique(v.begin(), v.end()) - v.begin());
+        };
+        return std::max(costs.cpu_us(distinct(local_e), local_p),
+                         costs.remote_us(std::popcount(rows), distinct(remote_e), remote_p));
+    };
+    std::mt19937 random(7);
+    double worst = 1.0;
+    for (int trial = 0; trial < 400; ++trial) {
+        const int rows = 1 + int(random() % 5);
+        std::vector<wire::FittedPick> picks;
+        for (int r = 0; r < rows; ++r)
+            for (int k = 0; k < 6; ++k) {
+                const int expert = int(random() % 10);   // (few experts: rows share them)
+                if (random() % 4 == 0) continue;          // (the GPUs hold some)
+                bool seen = false;
+                for (const auto& p : picks) seen |= p.expert == expert && p.row == r;
+                if (seen) continue;
+                picks.push_back({expert, expert % 3 == 0 ? -1 : expert, r});
+            }
+        if (picks.empty()) continue;
+        const auto chosen = wire::fitted_decode<capacity>(picks, rows, costs);
+        // an expert sent in a row of the frame is sent in every row of the frame that has it
+        unsigned frame_rows = 0;
+        for (std::size_t i = 0; i < picks.size(); ++i)
+            if (chosen[i]) frame_rows |= 1u << picks[i].row;
+        for (std::size_t i = 0; i < picks.size(); ++i)
+            for (std::size_t j = 0; j < picks.size(); ++j)
+                if (chosen[i] && picks[j].expert == picks[i].expert && (frame_rows & (1u << picks[j].row)))
+                    expect(chosen[j], "an expert is sent whole within the frame's rows");
+        // the optimum over every row mask and every set of held experts, sent whole within the mask
+        std::vector<int> held;
+        for (const auto& p : picks)
+            if (p.slot >= 0 && std::find(held.begin(), held.end(), p.expert) == held.end()) held.push_back(p.expert);
+        int best = time_of(picks, {});
+        for (unsigned mask = 1; mask < (1u << rows); ++mask)
+            for (unsigned set = 1; set < (1u << held.size()); ++set) {
+                std::array<bool, capacity> sent{};
+                for (std::size_t i = 0; i < picks.size(); ++i)
+                    for (std::size_t h = 0; h < held.size(); ++h)
+                        if ((set & (1u << h)) && picks[i].expert == held[h] && (mask & (1u << picks[i].row)))
+                            sent[i] = true;
+                best = std::min(best, time_of(picks, sent));
+            }
+        const int got = time_of(picks, chosen);
+        expect(got <= time_of(picks, {}), "never worse than all local");
+        worst = std::max(worst, double(got) / double(best));
+    }
+    expect(worst <= 1.10, "the fitted split is within 10% of the exhaustive optimum");
+    std::printf("fitted split: worst %.3f of the optimum over 400 random calls\n", worst);
+    const auto parsed = wire::FittedSplitCosts::parse("1,2,3,4,5,6,7,8,9,10");
+    expect(parsed.cpu_base_us == 1 && parsed.transport_us[4] == 8 && parsed.remote_extra_pick_us == 10,
+           "the cost override parses");
+    expect(wire::FittedSplitCosts::parse("1,2,x").cpu_expert_us == 395, "a bad override keeps the defaults");
+}
+
 void exercise_peer_policy() {
     const auto ip = [](const char* text) {
         in6_addr address{};
@@ -471,6 +545,7 @@ int main() {
         exercise_prefill_pack();
         exercise_tp1_decode_balance();
         exercise_exact_decode_split();
+        exercise_fitted_decode_split();
         exercise_tp1_prefill_finish();
         exercise_reconnect();
         exercise_exl3_handshake();
