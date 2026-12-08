@@ -51,6 +51,7 @@ void check(cudaError_t result) {
 struct Stream {
     cudaStream_t handle{};
     Stream() { check(cudaStreamCreate(&handle)); }
+    explicit Stream(unsigned flags) { check(cudaStreamCreateWithFlags(&handle, flags)); }
     ~Stream() { cudaStreamDestroy(handle); }
 };
 
@@ -106,7 +107,7 @@ class Experts {
     std::mutex table_mutex_;
     std::vector<wire::SlotEntry> slots_;
     std::vector<uint8_t> loading_;
-    Stream copy_stream_;
+    Stream copy_stream_{cudaStreamNonBlocking};   // (a load never waits for, or holds up, the compute stream)
 
 public:
     void init_table(const wire::Manifest& map) {
@@ -165,7 +166,9 @@ public:
         bool same = copied;
         if (copied && verify) {
             std::vector<uint8_t> back(wire::expert_bytes);
-            same = cudaMemcpy(back.data(), resident_[slot], back.size(), cudaMemcpyDeviceToHost) == cudaSuccess &&
+            same = cudaMemcpyAsync(back.data(), resident_[slot], back.size(), cudaMemcpyDeviceToHost,
+                                   copy_stream_.handle) == cudaSuccess &&
+                   cudaStreamSynchronize(copy_stream_.handle) == cudaSuccess &&
                    std::memcmp(back.data(), staging, back.size()) == 0;
             if (!same) std::fprintf(stderr, "maya-expert-server: slot %u readback differs from the store\n", slot);
         }

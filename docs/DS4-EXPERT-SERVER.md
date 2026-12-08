@@ -250,7 +250,12 @@ ds4: expert cache: 71.4% of 52310 CPU-lane decode picks held by the expert serve
 | `MAYA_DS4_EXPERT_CACHE_BONUS` | 4 | Picks |
 | `MAYA_DS4_EXPERT_CACHE_INTERVAL_MS` | 100 | Minimum time between loads |
 
-On the server, `MAYA_DS4_EXPERT_CACHE_VERIFY=1` reads each loaded slot back and compares it with the store's bytes.
+Loads copy on their own non-blocking stream, so a load never waits for decode work or holds it up. An earlier build
+copied on a blocking stream and read each slot back through pageable memory on the default stream. Within minutes of
+loading it put the server's decode kernels into a lasting slow state (about 130 ms a step instead of 55, with the GPU
+waiting rather than computing). On the server, `MAYA_DS4_EXPERT_CACHE_VERIFY=1` reads each loaded slot back and
+compares it with the store's bytes. It is for diagnosis; leave it off while serving (the store's SHA-256 already checks
+every read).
 The cache holds MXFP4 experts only. `tests/ds4_expert_server_cache_test.cpp` covers the table, policy, saved state,
 control wire, stale replies and the store without a GPU.
 
