@@ -51,6 +51,7 @@
 #include "ds4_ram_slice.hpp"
 #include "ds4_tp_kind.hpp"
 #include "ds4_store.hpp"
+#include "ds4_expert_server_cache_link.hpp"
 #include "ds4_expert_server_client.hpp"
 #include "ds4_expert_server_env.hpp"
 
@@ -17095,6 +17096,9 @@ struct Model::Impl {
                              "MAYA_DS4_EXPERT_SERVER_TIMEOUT_US", exl3_remote ? expert_server::exl3_decode_mode : 'K');
         if (expert_server_map)
             std::fprintf(stderr, "ds4: expert server %s\n", expert_server_ready ? "connected" : "using the local CPU lane");
+        // MAYA_DS4_EXPERT_CACHE=1: the server's slots follow the decode routing (ds4_expert_server_cache_link.hpp)
+        if (auto* cache = expert_server::CacheManager::get(); cache && expert_server_map && !exl3_remote)
+            cache->attach(expert_server_worker);
         // MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE=3 splits MXFP4 decode steps of 1-5 rows between the CPU lane and
         // the expert server so both are predicted to finish together. Otherwise every held pick goes remote.
         const char* balance_option = expert_server::env("MAYA_DS4_EXPERT_SERVER_DECODE_BALANCE");
@@ -17387,6 +17391,9 @@ struct Model::Impl {
                 };
 #if defined(__linux__) && defined(MAYA_USE_HIP)
                 if (lane_route & kDecodeLaneRequest) {
+                    // the expert cache's scores: the experts this decode window needs from the CPU lane
+                    if (auto* cache = expert_server::CacheManager::get(); cache && !l.mtp)
+                        for (const auto& pick : picks) cache->note(li, pick.first);
 #if defined(MAYA_DS4_SPIN_DIAGNOSTICS)
                     if (spin_diagnostics_on) lane_watch.stage.store("tcp-refresh", std::memory_order_relaxed);
 #endif

@@ -1,7 +1,12 @@
 // Read and verify the ordered resident expert payload before the worker listens.
 #pragma once
 
+#include "ds4_expert_server_cache.hpp"
 #include "ds4_expert_server_client.hpp"
+
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #include <openssl/evp.h>
 
@@ -99,5 +104,67 @@ void load_weight_segments(const std::vector<WeightSegment>& segments, const Mani
     if (slot != map.count || ordered.finish() != map.digest)
         throw std::runtime_error("weights do not match the manifest digest");
 }
+
+// The cache's expert store (tools/ds4/export_expert_store.py): every expert in (layer, expert) order, each verified
+// against the index's digest when it is read.
+class ExpertStore {
+public:
+    ExpertStore() = default;
+    ExpertStore(const ExpertStore&) = delete;
+    ExpertStore& operator=(const ExpertStore&) = delete;
+    ~ExpertStore() {
+        if (fd_ >= 0) ::close(fd_);
+    }
+
+    void open(const std::string& store, const std::string& index) {
+        std::ifstream in(index);
+        std::string format, version;
+        int layers = 0, experts = 0;
+        size_t bytes = 0;
+        if (!(in >> format >> version >> layers >> experts >> bytes) || format != "maya-ds4-expert-store" ||
+            version != "1" || layers != cache_layers || experts != cache_experts || bytes != expert_bytes)
+            throw std::runtime_error("unsupported expert store index: " + index);
+        digests_.assign(cache_keys, {});
+        int layer, expert;
+        std::string digest;
+        size_t rows = 0;
+        while (in >> layer >> expert >> digest) {
+            if (layer < 0 || layer >= cache_layers || expert < 0 || expert >= cache_experts || digest.size() != 64 ||
+                !digests_[size_t(layer * cache_experts + expert)].empty())
+                throw std::runtime_error("invalid expert store index row");
+            digests_[size_t(layer * cache_experts + expert)] = digest;
+            ++rows;
+        }
+        if (rows != size_t(cache_keys)) throw std::runtime_error("expert store index is incomplete");
+        fd_ = ::open(store.c_str(), O_RDONLY | O_CLOEXEC);
+        if (fd_ < 0) throw std::runtime_error("cannot open expert store: " + store);
+        struct stat info{};
+        if (fstat(fd_, &info) != 0 || size_t(info.st_size) != size_t(cache_keys) * expert_bytes)
+            throw std::runtime_error("expert store has the wrong length: " + store);
+    }
+
+    bool available() const { return fd_ >= 0; }
+
+    // One expert into `out` (expert_bytes), its digest checked; a ControlStatus.
+    uint32_t read(int layer, int expert, uint8_t* out) const {
+        if (fd_ < 0) return control_no_store;
+        if (layer < 0 || layer >= cache_layers || expert < 0 || expert >= cache_experts) return control_bad_request;
+        const size_t key = size_t(layer * cache_experts + expert);
+        size_t done = 0;
+        while (done < expert_bytes) {
+            const ssize_t got = ::pread(fd_, out + done, expert_bytes - done, off_t(key * expert_bytes + done));
+            if (got < 0 && errno == EINTR) continue;
+            if (got <= 0) return control_read_failed;
+            done += size_t(got);
+        }
+        WeightDigest digest;
+        digest.add(std::span<const uint8_t>(out, expert_bytes));
+        return digest.finish() == digests_[key] ? uint32_t(control_ok) : uint32_t(control_digest_mismatch);
+    }
+
+private:
+    int fd_ = -1;
+    std::vector<std::string> digests_;
+};
 
 }  // namespace maya::ds4::expert_server

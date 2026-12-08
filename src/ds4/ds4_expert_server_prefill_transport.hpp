@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ds4_expert_server_cache_link.hpp"
 #include "ds4_expert_server_client.hpp"
 #include "ds4_expert_server_prefill_admission.hpp"
 
@@ -76,6 +77,8 @@ public:
             (void)worker_.open(expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_PEER"),
                                expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_PORT"),
                                expert_server::env("MAYA_DS4_EXPERT_SERVER_PP_MAP"), "MAYA_DS4_EXPERT_SERVER_PP_TIMEOUT_US", mode);
+            // (the expert cache: the decode and prefill connections share one slot table)
+            if (auto* cache = expert_server::CacheManager::get(); cache && mode == 'P') cache->attach(worker_);
         } else {
             worker_.refresh();
         }
