@@ -298,14 +298,24 @@ class PackGgufTablesAndPlanTest(unittest.TestCase):
                                                                             [HD, ROWS])])
         return m
 
-    def test_q8_0_and_bf16_tables_refused_with_the_fix(self):
-        for typ, name in ((8, "Q8_0"), (30, "BF16")):
+    def test_q8_0_engram_table_uses_its_original_shard(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            model = self.model(root, 8)
+            out = root / "out"
+            result = run_pack("--model", str(model), "--out", str(out))
+            self.assertEqual(result.returncode, 0, result.stderr)
+            _, tensors = parse_tensors_txt(out / "tensors.txt")
+            self.assertEqual(tensors["layers.1.engram.embed.weight"][0], "Q8_0")
+
+    def test_bf16_tables_refused_with_the_fix(self):
+        for typ, name in ((30, "BF16"),):
             with self.subTest(table=name), tempfile.TemporaryDirectory() as d:
                 root = pathlib.Path(d)
                 m = self.model(root, typ)
                 p = run_pack("--model", str(m), "--out", str(root / "out"))
                 self.assertNotEqual(p.returncode, 0)
-                self.assertIn("is in %s - the engine reads tables in Q6_K, Q5_K, IQ4_NL, MXFP8" % name, p.stderr)
+                self.assertIn("is in %s - the engine reads tables in Q8_0, Q4_K, Q6_K, Q5_K, IQ4_NL, MXFP8" % name, p.stderr)
                 self.assertIn("--without model-00002-of-00002.gguf", p.stderr)
                 self.assertFalse((root / "out" / "tensors.txt").exists())
                 # the way round it: Maya's Q6_K tables (here: a Q6_K table GGUF) in place of the shard
