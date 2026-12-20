@@ -113,9 +113,32 @@ Q4_DEV void q4k_kv_store(const q4_item & it, const float * buf, uint8_t * row, u
             reinterpret_cast<uint16_t *>(row)[i] = q4_f32_to_f16(buf[i]);
         }
     } else if (kt == q4a_kv_q8_0) {
+#if defined(Q4_GPU_CUDA)
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            const float * xb   = buf + b * 32;
+            float         amax = 0.0f;
+            Q4_UNROLL
+            for (int j = 0; j < 32; ++j) {
+                const float v = q4_fabsf(xb[j]);
+                amax          = amax > v ? amax : v;
+            }
+            const float d  = amax / 127.0f;
+            const float id = d != 0.0f ? 1.0f / d : 0.0f;
+            uint8_t *   bp = row + b * 34;
+            if (l == 0) {
+                const uint16_t h = q4_f32_to_f16(d);
+                bp[0]            = (uint8_t) (h & 0xffu);
+                bp[1]            = (uint8_t) (h >> 8);
+            }
+            bp[2 + l]      = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[l] * id)) & 0xffu);
+            bp[2 + 16 + l] = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[16 + l] * id)) & 0xffu);
+        }
+#else
         for (int b = l; b < n / 32; b += 16) {
             q4k_q8_block(buf + b * 32, row + b * 34, nullptr);
         }
+#endif
     } else {
         for (int i = l; i < n; i += 16) {
             reinterpret_cast<float *>(row)[i] = buf[i];
@@ -131,9 +154,30 @@ Q4_DEV void q4k_kv_round(const q4_item & it, float * buf, uint32_t kt, int n) {
             buf[i] = q4_f16_to_f32(q4_f32_to_f16(buf[i]));
         }
     } else if (kt == q4a_kv_q8_0) {
+#if defined(Q4_GPU_CUDA)
+        const int nb = n / 32;
+        for (int b = 0; b < nb; ++b) {
+            float * xb   = buf + b * 32;
+            float   amax = 0.0f;
+            Q4_UNROLL
+            for (int j = 0; j < 32; ++j) {
+                const float v = q4_fabsf(xb[j]);
+                amax          = amax > v ? amax : v;
+            }
+            const float    d  = amax / 127.0f;
+            const float    id = d != 0.0f ? 1.0f / d : 0.0f;
+            const uint16_t h  = q4_f32_to_f16(d);
+            const float    dh = q4_f16_to_f32(h);
+            const uint8_t  q0 = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[l] * id)) & 0xffu);
+            const uint8_t  q1 = (uint8_t) ((uint32_t) q4k_trunc_i32(q4x_roundf(xb[16 + l] * id)) & 0xffu);
+            xb[l]             = (float) (int8_t) q0 * dh;
+            xb[16 + l]        = (float) (int8_t) q1 * dh;
+        }
+#else
         for (int b = l; b < n / 32; b += 16) {
             q4k_q8_block(buf + b * 32, nullptr, buf + b * 32);
         }
+#endif
     }
 }
 
@@ -155,13 +199,13 @@ Q4_DEV void q4k_norm_rope16(const q4_item & it, float * buf, int n, bool on, flo
     }
     q4_sync(it);
     if (on && rope) {
-        const int half = n_rot / 2;
-        for (int ic = l; ic < half; ic += 16) {
+        const int n_half = n_rot / 2;
+        for (int ic = l; ic < n_half; ic += 16) {
             const float c = rope[2 * ic], s = rope[2 * ic + 1];
-            const float x0 = buf[ic], x1 = buf[ic + half];
+            const float x0 = buf[ic], x1 = buf[ic + n_half];
             const float a0 = x0 * c, a1 = x1 * s, b0 = x0 * s, b1 = x1 * c;
             buf[ic]        = a0 - a1;
-            buf[ic + half] = b0 + b1;
+            buf[ic + n_half] = b0 + b1;
         }
     }
     q4_sync(it);
@@ -450,6 +494,7 @@ template <int NT> Q4_DEV void q4k_attn_merge(const q4_item & it, unsigned char *
     }
 }
 
+#if !defined(__METAL_VERSION__)  // the host side: the Metal compiler reads only the kernels above
 // host: the launchers' shape checks (q4::error before anything is queued); they return the group-local bytes
 inline void q4k_attn_kv_check(const q4a_kv & kv, const char * who) {
     const bool ok = (kv.kv_type == q4a_kv_f32 || kv.kv_type == q4a_kv_f16 ||
@@ -464,7 +509,7 @@ inline uint64_t q4k_attn_prep_check(const q4a_attn_prep & a) {
     q4k_attn_kv_check(a.kv, "attn_prep");
     const int      maxn = a.kv.hd > a.idim ? a.kv.hd : a.idim;
     const uint64_t lds  = 16u * (uint64_t) maxn * 4u;  // 16 groups of 16 (NT = 256)
-    if (a.nh <= 0 || a.n_rot < 0 || a.n_rot > a.kv.hd || a.n_rot % 2 != 0 ||
+    if (a.nh < 0 || a.n_rot < 0 || a.n_rot > a.kv.hd || a.n_rot % 2 != 0 ||
         (a.ih > 0 && (a.idim < a.n_rot || (a.kv.kv_type == q4a_kv_q8_0 && a.idim % 32 != 0))) || lds > Q4_LDS_MAX ||
         a.seq.T_cap <= 0) {
         throw q4::error("attn_prep: bad shape (nh " + std::to_string(a.nh) + ", hd " + std::to_string(a.kv.hd) +
@@ -503,3 +548,4 @@ void q4g_attn_prep(q4g_stream_t s, const q4a_attn_prep & a);
 void q4g_attn(q4g_stream_t s, const q4a_attn & a, int ta = q4a_attn_ta);
 void q4g_attn_check();
 #endif
+#endif  // !__METAL_VERSION__

@@ -248,7 +248,7 @@ public:
             maya::ds4::moe_combine(output_.data, partial_.data, output_rows_.data, scales_.data,
                                   rows, wire::picks_per_row, 0, index_count, wire::dimension, stream);
         } else {
-            const bool ok = exl3_layouts_.empty() ? gg::win_experts(args, stream, /*cpu_order=*/true)
+            const bool ok = exl3_layouts_.empty() ? gg::win_experts(args, stream, /*skip_combine=*/false, /*cpu_order=*/true)
                                                   : x3::win_experts(args, stream);
             if (!ok) throw std::runtime_error("remote decode kernel rejected the expert job");
         }
